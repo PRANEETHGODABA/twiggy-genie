@@ -1,0 +1,21 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+.next/
+node_modules/
+dist/
+build/
+coverage/
+*.log
+.DS_Store
+.neon
+.env.local
+
+# Packaging & Next.js generated artifacts
+*.egg-info/
+*.tsbuildinfo
+next-env.d.ts
