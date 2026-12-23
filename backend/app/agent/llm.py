@@ -4,6 +4,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -93,6 +94,7 @@ class BaseLLMAdapter(Protocol):
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        allow_tool_calls: bool = True,
     ) -> LLMResponse: ...
 
 
@@ -158,17 +160,15 @@ class GeminiAdapter:
         self.api_key = api_key
         self.model = model or "gemini-3.5-flash-lite"
 
-    async def generate(
+    def _build_gemini_request(
         self,
         *,
+        types: Any,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-    ) -> LLMResponse:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=self.api_key)
+        allow_tool_calls: bool = True,
+    ) -> tuple[list[Any], Any]:
         declarations = [
             types.FunctionDeclaration(
                 name=t["name"],
@@ -179,7 +179,9 @@ class GeminiAdapter:
         ]
 
         contents: list[types.Content] = []
-        for msg in messages:
+        i = 0
+        while i < len(messages):
+            msg = messages[i]
             role = msg["role"]
             if role == "user":
                 contents.append(
@@ -188,37 +190,49 @@ class GeminiAdapter:
                         parts=[types.Part.from_text(text=msg.get("content") or "")],
                     )
                 )
+                i += 1
             elif role == "assistant":
                 parts: list[types.Part] = []
                 if msg.get("content"):
                     parts.append(types.Part.from_text(text=msg["content"]))
                 for tc in msg.get("tool_calls", []):
+                    fc_kwargs: dict[str, Any] = {
+                        "name": tc["name"],
+                        "args": tc.get("arguments", {}),
+                    }
+                    if tc.get("id"):
+                        fc_kwargs["id"] = tc["id"]
                     parts.append(
                         types.Part(
-                            function_call=types.FunctionCall(
-                                name=tc["name"],
-                                args=tc.get("arguments", {}),
-                            ),
+                            function_call=types.FunctionCall(**fc_kwargs),
                             thought_signature=tc.get("thought_signature"),
                         )
                     )
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
+                i += 1
             elif role == "tool":
-                payload = msg.get("content")
-                if not isinstance(payload, dict):
-                    payload = {"result": payload}
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=msg["name"],
-                                response=payload,
-                            )
-                        ],
+                # Group consecutive tool responses into a single user Content block
+                # preserving exact FunctionCall id/name ordering for parallel tool calls.
+                resp_parts: list[types.Part] = []
+                while i < len(messages) and messages[i]["role"] == "tool":
+                    tmsg = messages[i]
+                    payload = tmsg.get("content")
+                    if not isinstance(payload, dict):
+                        payload = {"result": payload}
+                    fr_kwargs: dict[str, Any] = {
+                        "name": tmsg["name"],
+                        "response": payload,
+                    }
+                    if tmsg.get("tool_call_id"):
+                        fr_kwargs["id"] = tmsg["tool_call_id"]
+                    resp_parts.append(
+                        types.Part(function_response=types.FunctionResponse(**fr_kwargs))
                     )
-                )
+                    i += 1
+                contents.append(types.Content(role="user", parts=resp_parts))
+            else:
+                i += 1
 
         # Gemini 3.5 Flash-Lite must not end a GenerateContent request on a model role turn.
         while contents and contents[-1].role == "model":
@@ -245,9 +259,41 @@ class GeminiAdapter:
             "system_instruction": system_prompt,
             "tools": [types.Tool(function_declarations=declarations)] if declarations else None,
         }
+        if not allow_tool_calls and hasattr(types, "ToolConfig") and hasattr(
+            types, "FunctionCallingConfig"
+        ):
+            mode_val = (
+                types.FunctionCallingConfigMode.NONE
+                if hasattr(types, "FunctionCallingConfigMode")
+                and hasattr(types.FunctionCallingConfigMode, "NONE")
+                else "NONE"
+            )
+            config_kwargs["tool_config"] = types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(mode=mode_val)
+            )
         if thinking_config is not None:
             config_kwargs["thinking_config"] = thinking_config
-        config = types.GenerateContentConfig(**config_kwargs)
+        return contents, types.GenerateContentConfig(**config_kwargs)
+
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        allow_tool_calls: bool = True,
+    ) -> LLMResponse:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=self.api_key)
+        contents, config = self._build_gemini_request(
+            types=types,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            allow_tool_calls=allow_tool_calls,
+        )
 
         start = time.perf_counter()
         try:
@@ -273,13 +319,13 @@ class GeminiAdapter:
                         fc = part.function_call
                         tool_calls.append(
                             ToolCallSpec(
-                                id=f"call_{uuid.uuid4().hex[:10]}",
+                                id=getattr(fc, "id", None) or f"call_{uuid.uuid4().hex[:10]}",
                                 name=fc.name,
                                 arguments=dict(fc.args or {}),
                                 thought_signature=getattr(part, "thought_signature", None),
                             )
                         )
-                    elif getattr(part, "text", None):
+                    elif getattr(part, "text", None) and not getattr(part, "thought", False):
                         text_parts.append(part.text)
 
         meta = getattr(resp, "usage_metadata", None)
@@ -295,6 +341,84 @@ class GeminiAdapter:
             text="".join(text_parts) if text_parts else None,
             tool_calls=tool_calls,
             usage=usage,
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        allow_tool_calls: bool = True,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """Yield ('delta', text_chunk) immediately as Gemini streams, then ('done', LLMResponse)."""
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=self.api_key)
+        contents, config = self._build_gemini_request(
+            types=types,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            allow_tool_calls=allow_tool_calls,
+        )
+
+        start = time.perf_counter()
+        tool_calls: list[ToolCallSpec] = []
+        text_parts: list[str] = []
+        last_meta: Any = None
+        try:
+            stream = await client.aio.models.generate_content_stream(
+                model=self.model,
+                contents=contents,
+                config=config,
+            )
+            async for chunk in stream:
+                if getattr(chunk, "usage_metadata", None) is not None:
+                    last_meta = chunk.usage_metadata
+                if not chunk.candidates:
+                    continue
+                content = chunk.candidates[0].content
+                if not content or not content.parts:
+                    continue
+                for part in content.parts:
+                    if getattr(part, "function_call", None):
+                        fc = part.function_call
+                        tool_calls.append(
+                            ToolCallSpec(
+                                id=getattr(fc, "id", None) or f"call_{uuid.uuid4().hex[:10]}",
+                                name=fc.name,
+                                arguments=dict(fc.args or {}),
+                                thought_signature=getattr(part, "thought_signature", None),
+                            )
+                        )
+                    elif getattr(part, "text", None) and not getattr(part, "thought", False):
+                        text_chunk = part.text
+                        text_parts.append(text_chunk)
+                        yield ("delta", text_chunk)
+        except Exception as exc:
+            err_str = str(exc)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower():
+                raise LLMRateLimitError(retry_after=_extract_retry_after(err_str)) from exc
+            raise LLMAPIError(f"Gemini API error: {err_str}") from exc
+
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        usage = LLMUsage(
+            prompt_tokens=int(getattr(last_meta, "prompt_token_count", 0) or 0),
+            completion_tokens=int(getattr(last_meta, "candidates_token_count", 0) or 0),
+            total_tokens=int(getattr(last_meta, "total_token_count", 0) or 0),
+            latency_ms=latency_ms,
+            provider="gemini",
+            model=self.model,
+        )
+        yield (
+            "done",
+            LLMResponse(
+                text="".join(text_parts) if text_parts else None,
+                tool_calls=tool_calls,
+                usage=usage,
+            ),
         )
 
 
@@ -315,6 +439,7 @@ class GroqAdapter:
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        allow_tool_calls: bool = True,
     ) -> LLMResponse:
         import groq
 

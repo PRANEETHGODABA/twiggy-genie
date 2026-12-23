@@ -3,9 +3,19 @@ import type {
   Cart,
   ChatConfirmResponse,
   ChatDonePayload,
+  ChatTrace,
+  DecisionTrace,
+  MCPToolTrace,
+  MetadataPatchPayload,
+  MetadataPatchResponse,
   Order,
   OrdersListResponse,
   Profile,
+  RecommendationTrace,
+  SafetyDemoResult,
+  SafetyScenarioDef,
+  SafetyTrace,
+  SmartMetadata,
   StreamErrorPayload,
   ToolTrace,
 } from "./types";
@@ -378,8 +388,74 @@ export async function confirmOrder(
   );
 }
 
+export async function patchChatMetadata(
+  payload: MetadataPatchPayload,
+  token?: string,
+  signal?: AbortSignal
+): Promise<MetadataPatchResponse> {
+  return apiFetch<MetadataPatchResponse>(
+    "/api/chat/metadata",
+    {
+      method: "PATCH",
+      signal,
+      body: JSON.stringify(payload),
+    },
+    token
+  );
+}
+
+export async function getSafetyDemoScenarios(
+  token?: string,
+  signal?: AbortSignal
+): Promise<{ scenarios: SafetyScenarioDef[]; count: number; order_created: false }> {
+  return apiFetch("/api/safety-demo/scenarios", { method: "GET", signal }, token);
+}
+
+export async function runSafetyDemoScenario(
+  scenarioId: string,
+  token?: string,
+  signal?: AbortSignal
+): Promise<SafetyDemoResult> {
+  return apiFetch<SafetyDemoResult>(
+    "/api/safety-demo/run",
+    {
+      method: "POST",
+      signal,
+      body: JSON.stringify({ scenario_id: scenarioId }),
+    },
+    token
+  );
+}
+
+export async function getChatTrace(
+  sessionId: string,
+  token?: string,
+  signal?: AbortSignal
+): Promise<{ trace: ChatTrace | null; traces: ChatTrace[]; in_memory: boolean }> {
+  return apiFetch(
+    `/api/chat/trace?session_id=${encodeURIComponent(sessionId)}`,
+    { method: "GET", signal },
+    token
+  );
+}
+
 export interface StreamHandlers {
   onStatus?: (data: { message: string }) => void;
+  onMetadata?: (data: SmartMetadata) => void;
+  onTraceStart?: (data: {
+    seq: number;
+    trace_id: string;
+    request_id: string;
+    session_id: string;
+    user_message_summary: string;
+    metadata_summary: Record<string, unknown> | null;
+    timestamp: string;
+  }) => void;
+  onDecision?: (data: DecisionTrace) => void;
+  onToolStart?: (data: MCPToolTrace) => void;
+  onSafetyCheck?: (data: SafetyTrace) => void;
+  onRecommendation?: (data: RecommendationTrace) => void;
+  onTraceComplete?: (data: { trace: ChatTrace }) => void;
   onToolCall?: (data: { tool_name: string; arguments: Record<string, unknown> }) => void;
   onToolResult?: (data: ToolTrace) => void;
   onCartUpdate?: (data: Cart) => void;
@@ -468,6 +544,37 @@ export async function streamChat(
     switch (eventName) {
       case "status":
         handlers.onStatus?.(parsed as { message: string });
+        break;
+      case "metadata":
+        handlers.onMetadata?.(parsed as SmartMetadata);
+        break;
+      case "trace_start":
+        handlers.onTraceStart?.(
+          parsed as {
+            seq: number;
+            trace_id: string;
+            request_id: string;
+            session_id: string;
+            user_message_summary: string;
+            metadata_summary: Record<string, unknown> | null;
+            timestamp: string;
+          }
+        );
+        break;
+      case "decision":
+        handlers.onDecision?.(parsed as DecisionTrace);
+        break;
+      case "tool_start":
+        handlers.onToolStart?.(parsed as MCPToolTrace);
+        break;
+      case "safety_check":
+        handlers.onSafetyCheck?.(parsed as SafetyTrace);
+        break;
+      case "recommendation":
+        handlers.onRecommendation?.(parsed as RecommendationTrace);
+        break;
+      case "trace_complete":
+        handlers.onTraceComplete?.(parsed as { trace: ChatTrace });
         break;
       case "tool_call":
         handlers.onToolCall?.(parsed as { tool_name: string; arguments: Record<string, unknown> });

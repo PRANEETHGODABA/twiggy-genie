@@ -17,6 +17,7 @@ from app.routes.auth import router as auth_router
 from app.routes.chat import router as chat_router
 from app.routes.chat import set_genie_agent
 from app.routes.commerce import router as commerce_router
+from app.routes.safety_demo import router as safety_demo_router
 
 APP_VERSION = "0.6.0"
 
@@ -58,6 +59,7 @@ async def db_operational_error_handler(_request: Request, _exc: OperationalError
 app.include_router(auth_router)
 app.include_router(commerce_router)
 app.include_router(chat_router)
+app.include_router(safety_demo_router)
 mount_mcp(app)
 set_genie_agent(GenieAgent(mcp_client=MCPClientBridge(asgi_app=app, base_url=settings.mcp_base_url)))
 

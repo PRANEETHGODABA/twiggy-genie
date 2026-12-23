@@ -24,8 +24,10 @@ import {
   cancelOrder,
   confirmOrder,
   getCart,
+  getChatTrace,
   getOrder,
   isAbortError,
+  patchChatMetadata,
   readUserCache,
   removeUserCache,
   streamChat,
@@ -36,16 +38,23 @@ import type {
   CachedChatState,
   Cart,
   ChatMessage,
+  ChatTrace,
+  MetadataPatchPayload,
+  MetadataPatchResponse,
   Order,
   OrderingContext,
   PendingConfirmation,
+  SmartMetadata,
 } from "@/lib/types";
 import { useAuth } from "@/components/AuthProvider";
 import { CartPanel } from "@/components/CartPanel";
 import { Navbar } from "@/components/Navbar";
 import { OrderPreviewCard } from "@/components/OrderPreviewCard";
 import { OrderTrackingPanel } from "@/components/OrderTrackingPanel";
+import { SafetyDemoPanel } from "@/components/SafetyDemoPanel";
+import { SmartMetadataInspector } from "@/components/SmartMetadataInspector";
 import { ToolCallDrawer } from "@/components/ToolCallDrawer";
+import { TraceViewerPanel } from "@/components/TraceViewerPanel";
 
 interface SpeechRecognitionAlternative {
   transcript: string;
@@ -106,6 +115,10 @@ function ChatWorkspace() {
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [activeOrder, setActiveOrder] = useState<Order | null>(null);
   const [orderingContext, setOrderingContext] = useState<OrderingContext | null>(null);
+  const [metadata, setMetadata] = useState<SmartMetadata | null>(null);
+  const [metadataSyncedNotice, setMetadataSyncedNotice] = useState(false);
+  const [latestTrace, setLatestTrace] = useState<ChatTrace | null>(null);
+  const [activeSidePanel, setActiveSidePanel] = useState<"inspector" | "safety" | "trace" | null>("inspector");
   const [profileUpdatedToast, setProfileUpdatedToast] = useState(false);
   const [cacheLoaded, setCacheLoaded] = useState(false);
 
@@ -153,6 +166,18 @@ function ChatWorkspace() {
       setMessages(Array.isArray(cachedChat.messages) ? cachedChat.messages : []);
       setPendingConfirmation(cachedChat.pendingConfirmation ?? null);
       setOrderingContext(cachedChat.orderingContext ?? null);
+      if (cachedChat.sessionId) {
+        const cachedMeta = readUserCache<SmartMetadata>(
+          memberKey,
+          `metadata:${cachedChat.sessionId}`
+        );
+        if (cachedMeta) setMetadata(cachedMeta);
+        const cachedTrace = readUserCache<ChatTrace>(
+          memberKey,
+          `trace:${cachedChat.sessionId}`
+        );
+        if (cachedTrace) setLatestTrace(cachedTrace);
+      }
     }
 
     const cachedCart = readUserCache<Cart>(memberKey, "cart");
@@ -194,11 +219,36 @@ function ChatWorkspace() {
         .finally(() => cleanupOrder?.());
     }
 
+    let cleanupTrace: (() => void) | undefined;
+    let traceCtrl: AbortController | undefined;
+    if (cachedChat?.sessionId) {
+      const created = createRequestController();
+      traceCtrl = created.controller;
+      cleanupTrace = created.cleanup;
+      getChatTrace(cachedChat.sessionId, token, traceCtrl.signal)
+        .then((res) => {
+          if (traceCtrl?.signal.aborted || !mountedRef.current) return;
+          if (res.trace) {
+            setLatestTrace(res.trace);
+            writeUserCache(memberKey, `trace:${cachedChat.sessionId}`, res.trace);
+          } else {
+            setLatestTrace(null);
+            removeUserCache(memberKey, `trace:${cachedChat.sessionId}`);
+          }
+        })
+        .catch(() => {
+          // Silent — in-memory trace may be absent after cold start.
+        })
+        .finally(() => cleanupTrace?.());
+    }
+
     return () => {
       cartCtrl.abort();
       cleanupCart();
       orderCtrl?.abort();
       cleanupOrder?.();
+      traceCtrl?.abort();
+      cleanupTrace?.();
     };
   }, [token, memberKey, userId, createRequestController]);
 
@@ -250,12 +300,19 @@ function ChatWorkspace() {
     setMessages([]);
     setPendingConfirmation(null);
     setOrderingContext(null);
+    setMetadata(null);
+    setMetadataSyncedNotice(false);
+    setLatestTrace(null);
     setProfileUpdatedToast(false);
     setErrorBanner(null);
     if (memberKey) {
+      if (sessionId) {
+        removeUserCache(memberKey, `metadata:${sessionId}`);
+        removeUserCache(memberKey, `trace:${sessionId}`);
+      }
       removeUserCache(memberKey, "chat");
     }
-  }, [memberKey]);
+  }, [memberKey, sessionId]);
 
   const toggleVoiceInput = useCallback(() => {
     setSpeechError(null);
@@ -351,6 +408,82 @@ function ChatWorkspace() {
               if (controller.signal.aborted || !mountedRef.current) return;
               if (data?.message) setStatusText(data.message);
             },
+            onMetadata: (freshMeta) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setMetadata((prev) => {
+                if (
+                  freshMeta.session_synced_from_profile &&
+                  prev &&
+                  prev.conversation_context.revision > 0 &&
+                  freshMeta.conversation_context.revision === 1
+                ) {
+                  setMetadataSyncedNotice(true);
+                } else if (!freshMeta.session_synced_from_profile) {
+                  setMetadataSyncedNotice(false);
+                }
+                return freshMeta;
+              });
+              const metaSid = freshMeta.conversation_context?.conversation_session_id || sessionId;
+              if (metaSid) {
+                writeUserCache(memberKey, `metadata:${metaSid}`, freshMeta);
+              }
+            },
+            onTraceStart: (data) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setLatestTrace({
+                trace_id: data.trace_id,
+                request_id: data.request_id,
+                session_id: data.session_id,
+                user_message_summary: data.user_message_summary,
+                started_at: data.timestamp,
+                completed_at: null,
+                total_duration_ms: 0,
+                metadata_summary: data.metadata_summary,
+                decisions: [],
+                tool_calls: [],
+                safety_checks: [],
+                recommendations: [],
+                next_seq: data.seq,
+                tool_sequence: 0,
+              });
+            },
+            onDecision: (decision) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setLatestTrace((prev) =>
+                prev && prev.trace_id === decision.trace_id
+                  ? { ...prev, decisions: [...prev.decisions, decision] }
+                  : prev
+              );
+            },
+            onToolStart: (toolStart) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setLatestTrace((prev) => {
+                if (!prev || prev.trace_id !== toolStart.trace_id) return prev;
+                if (prev.tool_calls.some((t) => t.sequence === toolStart.sequence)) return prev;
+                return { ...prev, tool_calls: [...prev.tool_calls, toolStart] };
+              });
+            },
+            onSafetyCheck: (chk) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setLatestTrace((prev) =>
+                prev && prev.trace_id === chk.trace_id
+                  ? { ...prev, safety_checks: [...prev.safety_checks, chk] }
+                  : prev
+              );
+            },
+            onRecommendation: (rec) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setLatestTrace((prev) =>
+                prev && prev.trace_id === rec.trace_id
+                  ? { ...prev, recommendations: [...prev.recommendations, rec] }
+                  : prev
+              );
+            },
+            onTraceComplete: (payload) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              setLatestTrace(payload.trace);
+              writeUserCache(memberKey, `trace:${payload.trace.session_id}`, payload.trace);
+            },
             onToolCall: (data) => {
               if (controller.signal.aborted || !mountedRef.current) return;
               setActiveToolName(data.tool_name);
@@ -401,6 +534,14 @@ function ChatWorkspace() {
               setPendingConfirmation(payload.pending_confirmation ?? null);
               if (payload.ordering_context !== undefined) {
                 setOrderingContext(payload.ordering_context ?? null);
+              }
+              if (payload.metadata) {
+                setMetadata(payload.metadata);
+                writeUserCache(memberKey, `metadata:${payload.session_id}`, payload.metadata);
+              }
+              if (payload.trace) {
+                setLatestTrace(payload.trace);
+                writeUserCache(memberKey, `trace:${payload.session_id}`, payload.trace);
               }
               if (payload.profile_updated && payload.updated_profile) {
                 const syncedProfile = userId
@@ -566,10 +707,80 @@ function ChatWorkspace() {
     }
   };
 
+  const handleSaveMetadataPatch = useCallback(
+    async (payload: MetadataPatchPayload): Promise<MetadataPatchResponse> => {
+      if (!token || !memberKey) {
+        throw new Error("Please sign in to edit session metadata.");
+      }
+      const { controller, cleanup } = createRequestController();
+      try {
+        const res = await patchChatMetadata(payload, token, controller.signal);
+        if (!controller.signal.aborted && mountedRef.current) {
+          setMetadata(res.metadata);
+          setMetadataSyncedNotice(false);
+          writeUserCache(memberKey, `metadata:${res.session_id}`, res.metadata);
+          if (res.confirmations_invalidated) {
+            setPendingConfirmation(null);
+          }
+          if (res.profile_updated && res.updated_profile) {
+            const synced = userId
+              ? { ...res.updated_profile, user_id: userId }
+              : res.updated_profile;
+            setProfile(synced);
+            writeUserCache(memberKey, "profile", synced);
+            setProfileUpdatedToast(true);
+          }
+        }
+        return res;
+      } finally {
+        cleanup();
+      }
+    },
+    [token, memberKey, userId, setProfile, createRequestController]
+  );
+
   const cartItemCount = cart?.items?.reduce((sum, i) => sum + i.quantity, 0) ?? 0;
 
   const sidebarContent = (
     <div className="space-y-4">
+      <div className="apple-surface-subtle flex items-center gap-1 rounded-full p-1">
+        {(
+          [
+            { key: "inspector", label: "Inspector" },
+            { key: "safety", label: "Safety Demo" },
+            { key: "trace", label: "Trace" },
+          ] as const
+        ).map((tab) => {
+          const active = activeSidePanel === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              aria-expanded={active}
+              onClick={() => setActiveSidePanel(active ? null : tab.key)}
+              className={`apple-btn flex min-h-[38px] flex-1 items-center justify-center rounded-full px-2.5 text-[11px] font-semibold ${
+                active
+                  ? "bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white"
+                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeSidePanel === "inspector" && (
+        <SmartMetadataInspector
+          metadata={metadata}
+          sessionId={sessionId}
+          syncedNotice={metadataSyncedNotice}
+          onSavePatch={handleSaveMetadataPatch}
+        />
+      )}
+      {activeSidePanel === "safety" && <SafetyDemoPanel token={token} />}
+      {activeSidePanel === "trace" && <TraceViewerPanel trace={latestTrace} />}
+
       <CartPanel cart={cart} />
       {pendingConfirmation && (
         <OrderPreviewCard

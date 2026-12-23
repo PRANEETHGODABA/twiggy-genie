@@ -67,6 +67,8 @@ def _resolve_bucket(path: str) -> tuple[str, int] | None:
         return None
     if path == "/api/eval/token":
         return "eval", settings.rate_limit_eval_per_min
+    if path == "/api/safety-demo/run":
+        return "safety_demo", settings.rate_limit_mcp_per_min
     if path.startswith("/api/chat"):
         return "chat", settings.rate_limit_chat_per_min
     if path.startswith("/api/auth"):

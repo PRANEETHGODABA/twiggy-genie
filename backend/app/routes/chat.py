@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 
@@ -15,6 +16,7 @@ from app.agent.llm import LLMAPIError, LLMRateLimitError
 from app.auth import bearer_scheme, get_current_user
 from app.database import get_db
 from app.models import Profile, User
+from app.services.metadata import MetadataPatchRequest
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -130,13 +132,23 @@ async def chat_stream(
                 profile=profile,
             ):
                 yield _sse_format(event_name, data)
+        except asyncio.CancelledError:
+            return
         except SessionAccessError as exc:
             yield _sse_format(
                 "error",
                 {"code": "session_not_found", "message": exc.message, "retry_after": None},
             )
 
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/confirm")
@@ -163,3 +175,42 @@ async def chat_confirm(
     if not result["ok"]:
         raise HTTPException(status_code=400, detail=result["error"])
     return result
+
+
+@router.get("/trace")
+def get_chat_trace(
+    session_id: str = "",
+    current_user: User = Depends(get_current_user),
+    agent: GenieAgent = Depends(get_genie_agent),
+) -> dict:
+    """Read-only trace lookup; returns HTTP 200 with trace=null when missing or owned by another user."""
+    sid = session_id.strip()
+    if not sid:
+        return {"trace": None, "traces": [], "in_memory": True}
+    traces = agent.get_session_traces(current_user.id, sid)
+    return {
+        "trace": traces[-1] if traces else None,
+        "traces": traces,
+        "in_memory": True,
+    }
+
+
+@router.patch("/metadata")
+def patch_chat_metadata(
+    payload: MetadataPatchRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    agent: GenieAgent = Depends(get_genie_agent),
+):
+    profile = _profile_dict(db, current_user)
+    try:
+        return agent.patch_session_metadata(
+            db=db,
+            user=current_user,
+            profile=profile,
+            patch=payload,
+        )
+    except SessionAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
