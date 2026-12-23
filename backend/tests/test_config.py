@@ -61,8 +61,20 @@ def test_real_env_local_loads_and_normalizes():
 
 def test_gemini_adapter_uses_supported_default_model(monkeypatch):
     monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    adapter = build_default_llm_adapter(Settings(_env_file=None))
+
+    assert isinstance(adapter, GeminiAdapter)
+    assert adapter.model == "gemini-3.5-flash-lite"
+
+
+def test_gemini_model_env_var_overrides_default(monkeypatch):
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     adapter = build_default_llm_adapter(Settings(_env_file=None))
 

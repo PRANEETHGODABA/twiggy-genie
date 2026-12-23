@@ -164,3 +164,50 @@ async def test_genie_keeps_thought_signature_in_session_history():
     )
     assert assistant_message["tool_calls"][0]["thought_signature"] == signature
     assert events[-1][0] == "done"
+
+
+@pytest.mark.asyncio
+async def test_gemini_35_flash_lite_config_and_no_trailing_model_turn(monkeypatch):
+    captured: list[dict[str, Any]] = []
+
+    class FakeModels:
+        async def generate_content(self, **kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=types.Content(role="model", parts=[types.Part(text="Ok")])
+                    )
+                ],
+                usage_metadata=None,
+            )
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.aio = SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    adapter = GeminiAdapter(api_key="test-key")
+    assert adapter.model == "gemini-3.5-flash-lite"
+
+    await adapter.generate(
+        system_prompt="system",
+        messages=[
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Stale trailing model turn"},
+        ],
+        tools=[],
+    )
+
+    req = captured[0]
+    assert req["model"] == "gemini-3.5-flash-lite"
+    assert req["contents"][-1].role != "model"
+
+    config = req["config"]
+    assert config.temperature is None
+    assert config.top_p is None
+    assert config.top_k is None
+    assert config.frequency_penalty is None
+    assert config.presence_penalty is None
+    assert config.thinking_config is not None
+    assert config.thinking_config.thinking_level == types.ThinkingLevel.MEDIUM

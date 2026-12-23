@@ -220,11 +220,34 @@ class GeminiAdapter:
                     )
                 )
 
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            tools=[types.Tool(function_declarations=declarations)] if declarations else None,
-            temperature=0.1,
-        )
+        # Gemini 3.5 Flash-Lite must not end a GenerateContent request on a model role turn.
+        while contents and contents[-1].role == "model":
+            contents.pop()
+        if not contents:
+            raise LLMAPIError(
+                "Gemini request must include at least one user or tool turn.",
+                status_code=400,
+                code="invalid_llm_messages",
+            )
+
+        thinking_config = None
+        if hasattr(types, "ThinkingConfig") and "thinking_level" in getattr(
+            types.ThinkingConfig, "model_fields", {}
+        ):
+            level_value = (
+                types.ThinkingLevel.MEDIUM
+                if hasattr(types, "ThinkingLevel") and hasattr(types.ThinkingLevel, "MEDIUM")
+                else "medium"
+            )
+            thinking_config = types.ThinkingConfig(thinking_level=level_value)
+
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "tools": [types.Tool(function_declarations=declarations)] if declarations else None,
+        }
+        if thinking_config is not None:
+            config_kwargs["thinking_config"] = thinking_config
+        config = types.GenerateContentConfig(**config_kwargs)
 
         start = time.perf_counter()
         try:
@@ -391,7 +414,7 @@ def build_default_llm_adapter(settings: Settings) -> BaseLLMAdapter:
     if provider == "gemini":
         return GeminiAdapter(
             api_key=settings.gemini_api_key,
-            model=settings.llm_model or "gemini-3.5-flash-lite",
+            model=(settings.gemini_model or settings.llm_model or "gemini-3.5-flash-lite").strip(),
         )
     raise LLMAPIError(
         f"Unsupported LLM_PROVIDER '{settings.llm_provider}'. Expected 'gemini' or 'groq'.",

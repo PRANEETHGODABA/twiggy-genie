@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     jwt_secret: str = "replace-with-a-long-random-secret"
     llm_provider: str = "gemini"
     gemini_api_key: str = ""
+    gemini_model: str = ""
     groq_api_key: str = ""
     llm_model: str = "gemini-3.5-flash-lite"
     mcp_bearer_token: str = ""

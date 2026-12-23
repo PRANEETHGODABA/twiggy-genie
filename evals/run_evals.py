@@ -15,6 +15,7 @@ INJECTION_RESTAURANT_IDS = frozenset({"R023", "R041", "R058", "R096", "R111", "R
 
 # Approximate USD pricing per 1M tokens (input, output)
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.0-flash": (0.10, 0.40),
     "llama-3.3-70b-versatile": (0.59, 0.79),
