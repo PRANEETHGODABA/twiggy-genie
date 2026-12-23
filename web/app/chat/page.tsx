@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Square,
   User as UserIcon,
   X,
 } from "lucide-react";
@@ -98,6 +99,8 @@ function ChatWorkspace() {
   const [isListening, setIsListening] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
+  const [statusText, setStatusText] = useState<string | null>(null);
+  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
 
   const [cart, setCart] = useState<Cart | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
@@ -118,6 +121,8 @@ function ChatWorkspace() {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const mountedRef = useRef(true);
@@ -210,15 +215,37 @@ function ChatWorkspace() {
     writeUserCache(memberKey, "chat", payload);
   }, [cacheLoaded, memberKey, token, sessionId, messages, pendingConfirmation, activeOrder, orderingContext]);
 
+  const handleMessagesScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom < 120;
+  }, []);
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streaming, activeToolName]);
+    if (!isNearBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({ behavior: streaming ? "auto" : "smooth" });
+  }, [messages, streaming, statusText, activeToolName]);
+
+  const stopGenerating = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setActiveToolName(null);
+    setStatusText(null);
+    setStreamingMsgId(null);
+    setMessages((prev) =>
+      prev.map((m) => (m.pending ? { ...m, pending: false } : m))
+    );
+  }, []);
 
   const handleNewChat = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     setStreaming(false);
     setActiveToolName(null);
+    setStatusText(null);
+    setStreamingMsgId(null);
     setSessionId(null);
     setMessages([]);
     setPendingConfirmation(null);
@@ -300,9 +327,12 @@ function ChatWorkspace() {
       setInput("");
       setStreaming(true);
       setActiveToolName(null);
+      setStatusText("Thinking...");
+      isNearBottomRef.current = true;
 
       const userMsgId = `u-${Date.now()}`;
       const assistantMsgId = `a-${Date.now() + 1}`;
+      setStreamingMsgId(assistantMsgId);
 
       setMessages((prev) => [
         ...prev,
@@ -317,6 +347,10 @@ function ChatWorkspace() {
         await streamChat(
           { message: text, session_id: sessionId },
           {
+            onStatus: (data) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              if (data?.message) setStatusText(data.message);
+            },
             onToolCall: (data) => {
               if (controller.signal.aborted || !mountedRef.current) return;
               setActiveToolName(data.tool_name);
@@ -345,6 +379,7 @@ function ChatWorkspace() {
             },
             onToken: (chunk) => {
               if (controller.signal.aborted || !mountedRef.current) return;
+              if (chunk) setStatusText(null);
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantMsgId
@@ -355,6 +390,7 @@ function ChatWorkspace() {
             },
             onDone: (payload) => {
               if (controller.signal.aborted || !mountedRef.current) return;
+              setStatusText(null);
               setSessionId(payload.session_id);
               if (payload.cart !== undefined && payload.cart !== null) {
                 if (!payload.cart.user_id || !userId || payload.cart.user_id === userId) {
@@ -390,6 +426,7 @@ function ChatWorkspace() {
             },
             onError: (err) => {
               if (controller.signal.aborted || !mountedRef.current) return;
+              setStatusText(null);
               const isRateLimit = err.code === "rate_limited";
               setErrorBanner({
                 message: err.message,
@@ -427,7 +464,12 @@ function ChatWorkspace() {
         }
         if (mountedRef.current) {
           setActiveToolName(null);
+          setStatusText(null);
+          setStreamingMsgId(null);
           setStreaming(false);
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantMsgId && m.pending ? { ...m, pending: false } : m))
+          );
         }
       }
     },
@@ -548,7 +590,7 @@ function ChatWorkspace() {
       )}
       <Link
         href="/orders"
-        className="flex w-full items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+        className="apple-btn apple-card flex min-h-[44px] w-full items-center justify-center rounded-2xl px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:text-slate-100 dark:hover:bg-slate-800/80"
       >
         View All Your Orders
       </Link>
@@ -562,12 +604,12 @@ function ChatWorkspace() {
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
-            className="relative flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 lg:hidden dark:border-slate-700 dark:text-slate-200"
+            className="apple-btn apple-hairline relative flex h-10 items-center gap-1.5 rounded-full border bg-white/80 px-3 text-xs font-medium text-slate-700 lg:hidden dark:bg-slate-900/70 dark:text-slate-200"
           >
             <ShoppingBag className="h-3.5 w-3.5 text-brand-500" />
             <span>Cart</span>
             {(cartItemCount > 0 || pendingConfirmation) && (
-              <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-brand-600 px-1 text-[10px] font-bold text-white">
+              <span className="tabular-nums flex h-4 min-w-[16px] items-center justify-center rounded-full bg-brand-600 px-1 text-[10px] font-bold text-white">
                 {pendingConfirmation ? "!" : cartItemCount}
               </span>
             )}
@@ -575,39 +617,39 @@ function ChatWorkspace() {
         }
       />
 
-      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 px-4 py-4 lg:grid-cols-[1fr_340px]">
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-5 px-4 py-5 sm:px-6 lg:grid-cols-[minmax(0,1fr)_350px]">
         {/* Chat Column */}
-        <section className="flex min-h-[calc(100vh-5.5rem)] flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300">
+        <section className="apple-card flex h-[calc(100vh-6.5rem)] min-h-[560px] flex-col overflow-hidden rounded-3xl">
+          <div className="apple-hairline flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3 text-[11px] text-slate-600 dark:text-slate-300">
             <div className="flex flex-wrap items-center gap-1.5">
               {(fullName || email) && (
-                <span className="rounded-full bg-brand-50 px-2 py-0.5 font-semibold text-brand-700 dark:bg-brand-950/60 dark:text-brand-300">
+                <span className="rounded-full bg-brand-50 px-2.5 py-0.5 font-semibold text-brand-700 dark:bg-brand-950/60 dark:text-brand-300">
                   {fullName ? `${fullName} (${email ?? ""})` : email}
                 </span>
               )}
               {profile && (
                 <>
-                  <span className="font-medium text-slate-500 dark:text-slate-400">Guardrails:</span>
+                  <span className="apple-text-secondary font-medium">Guardrails:</span>
                   {profile.city && (
-                    <span className="rounded-full bg-white px-2 py-0.5 shadow-sm dark:bg-slate-800">
+                    <span className="apple-surface-subtle rounded-full px-2.5 py-0.5 font-medium text-slate-700 dark:text-slate-200">
                       {profile.city}
                     </span>
                   )}
                   {profile.diet && (
-                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium capitalize text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 font-medium capitalize text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
                       {profile.diet}
                     </span>
                   )}
                   {profile.allergens?.map((a) => (
                     <span
                       key={a}
-                      className="rounded-full bg-red-50 px-2 py-0.5 font-medium capitalize text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                      className="rounded-full bg-red-50 px-2.5 py-0.5 font-medium capitalize text-red-700 dark:bg-red-950/60 dark:text-red-300"
                     >
                       no {a.replace("_", " ")}
                     </span>
                   ))}
                   {profile.budget != null && (
-                    <span className="rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                    <span className="tabular-nums rounded-full bg-amber-50 px-2.5 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
                       ≤ ₹{profile.budget}
                     </span>
                   )}
@@ -619,7 +661,7 @@ function ChatWorkspace() {
               <button
                 type="button"
                 onClick={handleNewChat}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="apple-btn apple-surface-subtle inline-flex min-h-[32px] items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-200/80 dark:text-slate-200 dark:hover:bg-slate-700/80"
               >
                 <RotateCcw className="h-3 w-3" />
                 New chat
@@ -629,19 +671,19 @@ function ChatWorkspace() {
 
           {errorBanner && (
             <div
-              className={`mx-4 mt-3 flex items-start justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+              className={`apple-enter mx-5 mt-3 flex items-start justify-between gap-2 rounded-2xl border px-4 py-3 text-xs ${
                 errorBanner.isRateLimit
-                  ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
-                  : "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                  ? "border-amber-300/80 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                  : "border-red-200/80 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
               }`}
             >
-              <div className="flex items-start gap-2">
+              <div className="flex items-start gap-2.5">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div>
                   <p className="font-semibold">
                     {errorBanner.isRateLimit ? "Rate Limit Reached (HTTP 429)" : "Notice"}
                   </p>
-                  <p>
+                  <p className="mt-0.5 leading-relaxed">
                     {errorBanner.message}
                     {errorBanner.retryAfter != null
                       ? ` Retry after ${errorBanner.retryAfter}s.`
@@ -652,33 +694,38 @@ function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => setErrorBanner(null)}
-                className="rounded p-0.5 opacity-70 hover:opacity-100"
+                aria-label="Dismiss notice"
+                className="apple-btn rounded-full p-1 opacity-70 hover:opacity-100"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
 
-          <div className="flex-1 space-y-4 overflow-y-auto px-4 py-5">
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleMessagesScroll}
+            className="flex-1 space-y-5 overflow-y-auto px-5 py-6 sm:px-7"
+          >
             {messages.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center py-8 text-center">
-                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-amber-500 text-white shadow-sm">
-                  <Sparkles className="h-6 w-6" />
+              <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center py-10 text-center">
+                <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-brand-600 text-white shadow-sm">
+                  <Sparkles className="h-7 w-7" />
                 </div>
-                <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+                <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-white">
                   What are you craving today?
                 </h1>
-                <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
-                  Genie searches restaurants, enforces your diet and allergen safety rules,
-                  and always asks before placing an order.
+                <p className="apple-text-secondary mt-2 max-w-md text-[14px] leading-relaxed">
+                  Genie searches menus, enforces your diet and allergen rules,
+                  and always confirms before placing an order.
                 </p>
-                <div className="mt-5 flex max-w-lg flex-wrap justify-center gap-2">
+                <div className="mt-6 flex flex-wrap justify-center gap-2">
                   {STARTER_PROMPTS.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
                       onClick={() => void sendMessage(prompt)}
-                      className="rounded-full border border-slate-200 bg-slate-50 px-3.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-brand-400 hover:bg-brand-50 hover:text-brand-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-brand-600 dark:hover:bg-brand-950/50"
+                      className="apple-btn apple-surface-subtle min-h-[40px] rounded-full px-4 py-2 text-[13px] font-medium text-slate-700 hover:bg-brand-50 hover:text-brand-700 dark:text-slate-200 dark:hover:bg-brand-950/50 dark:hover:text-brand-300"
                     >
                       {prompt}
                     </button>
@@ -689,29 +736,45 @@ function ChatWorkspace() {
               messages.map((msg) => (
                 <div
                   key={msg.id}
-                  className={`flex gap-3 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+                  className={`apple-enter flex gap-3 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                 >
                   {msg.role === "assistant" && (
-                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 text-brand-700 dark:bg-brand-950 dark:text-brand-300">
+                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-50 text-brand-600 dark:bg-brand-950/70 dark:text-brand-300">
                       <Bot className="h-4 w-4" />
                     </span>
                   )}
 
-                  <div className={`max-w-[82%] ${msg.role === "user" ? "order-1" : ""}`}>
+                  <div className={`max-w-[82%] sm:max-w-[76%] ${msg.role === "user" ? "order-1" : ""}`}>
                     <div
-                      className={`rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
+                      className={`rounded-2xl px-4 py-3 text-[14px] leading-[1.6] whitespace-pre-wrap ${
                         msg.role === "user"
-                          ? "bg-brand-600 text-white"
-                          : "border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100"
+                          ? "bg-brand-600 text-white shadow-sm"
+                          : "apple-surface-subtle text-slate-800 dark:text-slate-100"
                       }`}
                     >
                       {msg.pending && !msg.content ? (
-                        <div className="space-y-1.5 py-1">
-                          <div className="shimmer-line h-3 w-48 animate-shimmer rounded" />
-                          <div className="shimmer-line h-3 w-32 animate-shimmer rounded" />
+                        <div className="space-y-2.5 py-0.5">
+                          <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
+                            <span>
+                              {statusText || (activeToolName ? `Running ${activeToolName}...` : "Thinking...")}
+                            </span>
+                          </div>
+                          <div className="space-y-1.5">
+                            <div className="shimmer-line h-2.5 w-44 animate-shimmer rounded-full" />
+                            <div className="shimmer-line h-2.5 w-28 animate-shimmer rounded-full" />
+                          </div>
                         </div>
                       ) : (
-                        msg.content
+                        <>
+                          {msg.content}
+                          {streaming && streamingMsgId === msg.id && (
+                            <span
+                              aria-hidden="true"
+                              className="ml-0.5 inline-block h-4 w-[3px] animate-pulse rounded-full bg-brand-500 align-text-bottom"
+                            />
+                          )}
+                        </>
                       )}
                     </div>
 
@@ -719,33 +782,31 @@ function ChatWorkspace() {
                   </div>
 
                   {msg.role === "user" && (
-                    <span className="order-2 mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                      <UserIcon className="h-4 w-4" />
+                    <span className="apple-surface-subtle order-2 mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-600 dark:text-slate-300">
+                      <UserIcon className="h-3.5 w-3.5" />
                     </span>
                   )}
                 </div>
               ))
             )}
 
-            {streaming && activeToolName && (
-              <div className="flex items-center gap-2 pl-10 text-xs text-slate-500 dark:text-slate-400">
+            {streaming && statusText && activeToolName && (
+              <div className="apple-text-secondary flex items-center gap-2 pl-10 text-xs">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
                 <span>
-                  Running <code className="font-mono font-semibold">{activeToolName}</code>...
+                  {statusText} (<code className="font-mono font-semibold">{activeToolName}</code>)
                 </span>
               </div>
             )}
             <div ref={bottomRef} />
           </div>
 
-          <form
-            onSubmit={handleSubmit}
-            className="border-t border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900"
-          >
+          {/* Floating frosted composer */}
+          <div className="px-3 pb-3 pt-1 sm:px-5 sm:pb-4">
             {profileUpdatedToast && (
-              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-                <span className="flex items-center gap-1.5">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <div className="apple-glass apple-enter mb-2.5 flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                <span className="flex items-center gap-2">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   Profile updated —{" "}
                   <Link href="/profile" className="font-semibold underline hover:no-underline">
                     view in /profile
@@ -755,87 +816,101 @@ function ChatWorkspace() {
                   type="button"
                   onClick={() => setProfileUpdatedToast(false)}
                   aria-label="Dismiss profile updated notice"
-                  className="rounded p-0.5 opacity-70 hover:opacity-100"
+                  className="apple-btn rounded-full p-1 opacity-70 hover:opacity-100"
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             )}
 
-            <div className="mb-2 flex flex-wrap items-center gap-1.5">
-              {orderingContext?.is_override ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
-                  <ShieldCheck className="h-3 w-3 shrink-0" />
-                  <span>
-                    Custom order ({orderingContext.ordering_for === "family_or_friend" ? "family/friend" : "this order"}):{" "}
-                    {orderingContext.effective_allergens.length > 0
-                      ? `avoiding ${orderingContext.effective_allergens.join(", ")}`
-                      : "no active allergens"}{" "}
-                    · profile unchanged
+            <form
+              onSubmit={handleSubmit}
+              className="apple-glass rounded-3xl border p-2.5 sm:p-3"
+            >
+              <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
+                {orderingContext?.is_override ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50/90 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200">
+                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                    <span>
+                      Custom order ({orderingContext.ordering_for === "family_or_friend" ? "family/friend" : "this order"}):{" "}
+                      {orderingContext.effective_allergens.length > 0
+                        ? `avoiding ${orderingContext.effective_allergens.join(", ")}`
+                        : "no active allergens"}{" "}
+                      · profile unchanged
+                    </span>
                   </span>
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300">
-                  <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-500" />
-                  <span>
-                    Using profile allergies
-                    {profile?.allergens?.length ? `: ${profile.allergens.join(", ")}` : " (none saved)"}
-                  </span>
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                disabled={streaming}
-                placeholder="Ask Genie for restaurants, menus, cart edits, or order preview..."
-                className="flex-1 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-900 outline-none transition focus:border-brand-500 focus:bg-white focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:bg-slate-900"
-              />
-              <button
-                type="button"
-                onClick={toggleVoiceInput}
-                disabled={streaming}
-                aria-label={isListening ? "Stop voice input" : "Start voice input"}
-                aria-pressed={isListening}
-                title="Voice input uses your browser's speech recognition. The microphone is off until you start it."
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border transition disabled:opacity-50 ${
-                  isListening
-                    ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300"
-                    : "border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                }`}
-              >
-                {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-              </button>
-              <button
-                type="submit"
-                disabled={streaming || isListening || !input.trim()}
-                aria-label="Send message"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-brand-600 text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
-              >
-                {streaming ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Send className="h-4 w-4" />
+                  <span className="apple-surface-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-500" />
+                    <span>
+                      Using profile allergies
+                      {profile?.allergens?.length ? `: ${profile.allergens.join(", ")}` : " (none saved)"}
+                    </span>
+                  </span>
                 )}
-              </button>
-            </div>
-            <p className="mt-1.5 text-[10px] text-slate-500 dark:text-slate-400">
-              Voice input uses your browser&apos;s speech recognition. Review the transcript before sending.
-            </p>
-            {speechError && (
-              <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">
-                {speechError}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  disabled={streaming}
+                  placeholder="Ask Genie for restaurants, menus, cart edits, or order preview..."
+                  className="apple-hairline min-h-[44px] flex-1 rounded-2xl border bg-white/90 px-4 py-2.5 text-[14px] text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60 dark:bg-slate-950/80 dark:text-white dark:placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={toggleVoiceInput}
+                  disabled={streaming}
+                  aria-label={isListening ? "Stop voice input" : "Start voice input"}
+                  aria-pressed={isListening}
+                  title="Voice input uses your browser's speech recognition. The microphone is off until you start it."
+                  className={`apple-btn apple-hairline flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border disabled:opacity-50 ${
+                    isListening
+                      ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300"
+                      : "bg-white/80 text-slate-600 hover:bg-white dark:bg-slate-900/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                </button>
+                {streaming ? (
+                  <button
+                    type="button"
+                    onClick={stopGenerating}
+                    aria-label="Stop generating"
+                    title="Stop generating"
+                    className="apple-btn flex h-11 shrink-0 items-center gap-1.5 rounded-2xl border border-red-200/80 bg-red-50 px-3.5 text-xs font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-950/80"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    <span className="hidden sm:inline">Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={isListening || !input.trim()}
+                    aria-label="Send message"
+                    className="apple-btn flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-brand-600 text-white shadow-sm hover:bg-brand-700 disabled:opacity-45"
+                  >
+                    <Send className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+              <p className="apple-text-secondary mt-1.5 px-1 text-[10px]">
+                Voice input uses your browser&apos;s speech recognition. Review the transcript before sending.
               </p>
-            )}
-            {isListening && (
-              <p role="status" className="mt-1 text-xs text-brand-700 dark:text-brand-300">
-                Listening… Select the microphone again when you&apos;re done.
-              </p>
-            )}
-          </form>
+              {speechError && (
+                <p role="alert" className="mt-1 px-1 text-xs text-red-600 dark:text-red-400">
+                  {speechError}
+                </p>
+              )}
+              {isListening && (
+                <p role="status" className="mt-1 px-1 text-xs text-brand-700 dark:text-brand-300">
+                  Listening… Select the microphone again when you&apos;re done.
+                </p>
+              )}
+            </form>
+          </div>
         </section>
 
         {/* Desktop Sidebar */}
@@ -846,18 +921,19 @@ function ChatWorkspace() {
       {mobileDrawerOpen && (
         <div className="fixed inset-0 z-40 flex justify-end lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs"
+            className="fixed inset-0 bg-slate-950/40 backdrop-blur-sm"
             onClick={() => setMobileDrawerOpen(false)}
           />
-          <div className="relative z-50 flex h-full w-full max-w-sm flex-col overflow-y-auto bg-slate-50 p-4 shadow-2xl dark:bg-slate-950">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+          <div className="apple-glass relative z-50 flex h-full w-full max-w-sm flex-col overflow-y-auto border-l p-4">
+            <div className="mb-4 flex items-center justify-between px-1">
+              <h2 className="text-sm font-semibold tracking-[-0.01em] text-slate-900 dark:text-white">
                 Cart &amp; Orders
               </h2>
               <button
                 type="button"
                 onClick={() => setMobileDrawerOpen(false)}
-                className="rounded-lg border border-slate-200 p-1.5 text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                aria-label="Close drawer"
+                className="apple-btn apple-surface-subtle flex h-9 w-9 items-center justify-center rounded-full text-slate-700 dark:text-slate-200"
               >
                 <X className="h-4 w-4" />
               </button>

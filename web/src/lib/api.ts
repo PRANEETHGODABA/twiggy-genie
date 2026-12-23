@@ -379,6 +379,7 @@ export async function confirmOrder(
 }
 
 export interface StreamHandlers {
+  onStatus?: (data: { message: string }) => void;
   onToolCall?: (data: { tool_name: string; arguments: Record<string, unknown> }) => void;
   onToolResult?: (data: ToolTrace) => void;
   onCartUpdate?: (data: Cart) => void;
@@ -465,6 +466,9 @@ export async function streamChat(
     }
 
     switch (eventName) {
+      case "status":
+        handlers.onStatus?.(parsed as { message: string });
+        break;
       case "tool_call":
         handlers.onToolCall?.(parsed as { tool_name: string; arguments: Record<string, unknown> });
         break;
@@ -477,9 +481,12 @@ export async function streamChat(
       case "profile_updated":
         handlers.onProfileUpdate?.(parsed as Profile);
         break;
-      case "token":
-        handlers.onToken?.((parsed as { text?: string }).text ?? "");
+      case "delta":
+      case "token": {
+        const chunk = parsed as { delta?: string; text?: string };
+        handlers.onToken?.(chunk.delta ?? chunk.text ?? "");
         break;
+      }
       case "done":
         handlers.onDone?.(parsed as ChatDonePayload);
         break;

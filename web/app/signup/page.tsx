@@ -75,17 +75,17 @@ export default function SignupPage() {
   return (
     <div className="min-h-screen">
       <Navbar />
-      <main className="mx-auto max-w-xl px-4 py-8 sm:py-12">
-        <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-8">
-          <div className="mb-6 flex items-center gap-3">
-            <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-amber-500 text-white shadow-sm">
+      <main className="mx-auto max-w-xl px-4 py-10 sm:py-14">
+        <div className="apple-card apple-enter rounded-3xl p-7 sm:p-9">
+          <div className="mb-7 flex items-center gap-3.5">
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-brand-600 text-white shadow-sm">
               <Sparkles className="h-5 w-5" />
             </span>
             <div>
-              <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-                Create your Twiggy Genie account
+              <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-white">
+                Create your account
               </h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="apple-text-secondary mt-0.5 text-xs">
                 Your diet, allergen, and budget guardrails apply automatically on every order.
               </p>
             </div>
@@ -262,7 +262,7 @@ export default function SignupPage() {
             <button
               type="submit"
               disabled={loading}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
+              className="apple-btn flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-brand-700 disabled:opacity-50"
             >
               {loading && <Loader2 className="h-4 w-4 animate-spin" />}
               Create Account &amp; Start Chatting
