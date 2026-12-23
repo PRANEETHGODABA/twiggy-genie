@@ -6,14 +6,16 @@ Every commerce action runs through a Bearer-authenticated `/mcp` server backed b
 
 ---
 
-## Live URLs (Deploy Placeholders)
+## Live URLs
 
 | Surface | URL |
 | --- | --- |
-| Frontend (Vercel) | `https://<your-vercel-app>.vercel.app` |
-| Backend API (Render / Railway / Fly.io) | `https://<your-backend-service>.onrender.com` |
-| Health Check | `https://<your-backend-service>.onrender.com/health` |
-| Remote MCP Endpoint | `https://<your-backend-service>.onrender.com/mcp` |
+| GitHub Repository | [https://github.com/PRANEETHGODABA/twiggy-genie](https://github.com/PRANEETHGODABA/twiggy-genie) |
+| Frontend (Vercel) | [https://twiggy-genie-ten-beta.vercel.app](https://twiggy-genie-ten-beta.vercel.app) |
+| Backend API (Render) | [https://twiggy-genie-api-axna.onrender.com](https://twiggy-genie-api-axna.onrender.com) |
+| Health Check | [https://twiggy-genie-api-axna.onrender.com/health](https://twiggy-genie-api-axna.onrender.com/health) |
+| Swagger Docs | [https://twiggy-genie-api-axna.onrender.com/docs](https://twiggy-genie-api-axna.onrender.com/docs) |
+| Remote MCP Endpoint | [https://twiggy-genie-api-axna.onrender.com/mcp](https://twiggy-genie-api-axna.onrender.com/mcp) |
 
 ---
 
