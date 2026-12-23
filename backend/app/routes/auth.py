@@ -13,6 +13,7 @@ from app.auth import create_api_token, get_current_user, hash_password, verify_p
 from app.database import get_db
 from app.models import Profile, User
 from app.services.commerce import CommerceError, normalize_allergens, normalize_diet
+from app.services.profile import ProfileError, get_profile_data, replace_profile, serialize_profile
 
 router = APIRouter(prefix="/api", tags=["auth"])
 
@@ -48,16 +49,7 @@ class EvalTokenRequest(BaseModel):
 
 
 def _serialize_profile(profile: Profile) -> dict:
-    return {
-        "user_id": profile.user_id,
-        "city": profile.city,
-        "address": profile.address,
-        "lat": profile.lat,
-        "lng": profile.lng,
-        "diet": profile.diet,
-        "allergens": profile.allergens or [],
-        "budget": float(profile.budget) if profile.budget is not None else None,
-    }
+    return serialize_profile(profile)
 
 
 def _validate_diet_or_400(diet: str | None) -> str | None:
@@ -133,15 +125,7 @@ def get_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    profile = db.execute(
-        select(Profile).where(Profile.user_id == current_user.id)
-    ).scalar_one_or_none()
-    if profile is None:
-        profile = Profile(user_id=current_user.id, allergens=[])
-        db.add(profile)
-        db.commit()
-        db.refresh(profile)
-    return _serialize_profile(profile)
+    return get_profile_data(db, current_user)
 
 
 @router.put("/profile")
@@ -150,25 +134,20 @@ def update_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    profile = db.execute(
-        select(Profile).where(Profile.user_id == current_user.id)
-    ).scalar_one_or_none()
-    if profile is None:
-        profile = Profile(user_id=current_user.id, allergens=[])
-        db.add(profile)
-        db.flush()
-
-    diet = _validate_diet_or_400(payload.diet)
-    profile.city = payload.city.strip() if payload.city else None
-    profile.address = payload.address
-    profile.lat = payload.lat
-    profile.lng = payload.lng
-    profile.diet = diet
-    profile.allergens = normalize_allergens(payload.allergens)
-    profile.budget = Decimal(str(payload.budget)) if payload.budget is not None else None
-    db.commit()
-    db.refresh(profile)
-    return _serialize_profile(profile)
+    try:
+        return replace_profile(
+            db,
+            current_user,
+            city=payload.city,
+            address=payload.address,
+            lat=payload.lat,
+            lng=payload.lng,
+            diet=payload.diet,
+            allergens=payload.allergens,
+            budget=payload.budget,
+        )
+    except ProfileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @router.post("/eval/token", status_code=status.HTTP_201_CREATED)

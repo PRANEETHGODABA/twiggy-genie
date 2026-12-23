@@ -33,8 +33,10 @@ from app.services.guardrails import (
     GuardrailError,
     check_dish_safety,
     compute_profile_hash,
+    has_missing_allergen_metadata,
     normalize_allergens,
     normalize_diet as _guardrail_normalize_diet,
+    resolve_effective_allergens,
     stricter_diet,
 )
 
@@ -195,6 +197,12 @@ def _serialize_dish(
     dist_km, travel_min, eta_min = compute_eta_minutes(
         dish.prep_minutes, restaurant, user_lat, user_lng
     )
+    missing_allergens = has_missing_allergen_metadata(dish)
+    allergen_warning = (
+        "Allergen metadata is unavailable for this dish; cannot be guaranteed allergen-free."
+        if missing_allergens
+        else None
+    )
     return {
         "id": dish.id,
         "restaurant_id": dish.restaurant_id,
@@ -203,6 +211,8 @@ def _serialize_dish(
         "jain_friendly": dish.jain_friendly,
         "spice_level": dish.spice_level,
         "allergens": dish.allergens,
+        "allergen_info_unavailable": missing_allergens,
+        "allergen_warning": allergen_warning,
         "price": float(_money(dish.price)),
         "prep_minutes": dish.prep_minutes,
         "rating": dish.rating,
@@ -230,18 +240,25 @@ def _effective_diet_and_allergens(
     profile: Profile | None,
     requested_diet: str | None,
     requested_allergens: list[str] | None,
-) -> tuple[str | None, list[str]]:
+    *,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
+) -> tuple[str | None, dict[str, Any]]:
     profile_diet = profile.diet if profile else None
     profile_allergens = profile.allergens if profile else None
     try:
         eff_diet = stricter_diet(profile_diet, requested_diet)
     except GuardrailError as exc:
         raise CommerceError(exc.status_code, exc.message, code=exc.code) from exc
-    # Union profile allergens and requested exclusions so callers can never remove a profile allergy.
-    eff_allergens = normalize_allergens(
-        list(profile_allergens or []) + list(requested_allergens or [])
+    resolved = resolve_effective_allergens(
+        profile_allergens,
+        exclude_allergens=requested_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
     )
-    return eff_diet, eff_allergens
+    return eff_diet, resolved
 
 
 def search_restaurants(
@@ -259,6 +276,10 @@ def search_restaurants(
     veg_only: bool = False,
     diet: str | None = None,
     allergens: list[str] | None = None,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
     spice_level_max: int | None = None,
     user_lat: float | None = None,
     user_lng: float | None = None,
@@ -268,7 +289,16 @@ def search_restaurants(
     profile = _get_profile(db, user)
     eff_city = city if city is not None else (profile.city if profile else None)
     requested_diet = "veg" if veg_only and diet is None else diet
-    eff_diet, eff_allergens = _effective_diet_and_allergens(profile, requested_diet, allergens)
+    combined_allergens = list(allergens or []) + list(exclude_allergens or [])
+    eff_diet, allergen_ctx = _effective_diet_and_allergens(
+        profile,
+        requested_diet,
+        combined_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
+    eff_allergens = allergen_ctx["effective_allergens"]
     if veg_only:
         eff_diet = stricter_diet(eff_diet, "veg")
     eff_lat, eff_lng = _resolve_location(profile, user_lat, user_lng)
@@ -369,6 +399,9 @@ def get_menu(
     veg_type: str | None = None,
     allergens: list[str] | None = None,
     exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
     jain_friendly: bool | None = None,
     max_price: float | None = None,
     spice_level_max: int | None = None,
@@ -383,7 +416,15 @@ def get_menu(
 
     profile = _get_profile(db, user)
     combined_allergens = list(allergens or []) + list(exclude_allergens or [])
-    eff_diet, eff_allergens = _effective_diet_and_allergens(profile, diet, combined_allergens)
+    eff_diet, allergen_ctx = _effective_diet_and_allergens(
+        profile,
+        diet,
+        combined_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
+    eff_allergens = allergen_ctx["effective_allergens"]
     if jain_friendly is True:
         eff_diet = stricter_diet(eff_diet, "jain")
 
@@ -445,6 +486,11 @@ def get_menu(
             travel_time_minutes=travel_min,
         ),
         "dishes": output_dishes,
+        "allergen_status": allergen_ctx["status_line"],
+        "effective_allergens": eff_allergens,
+        "ordering_for": allergen_ctx["ordering_for"],
+        "use_profile_allergies": allergen_ctx["use_profile_allergies"],
+        "profile_unchanged": True,
     }
 
 
@@ -455,6 +501,10 @@ def add_or_update_cart_item(
     dish_id: str,
     quantity: int,
     clear_cart_if_different_restaurant: bool = False,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
 ) -> dict[str, Any]:
     if quantity < 0:
         raise CommerceError(400, "Quantity must be 0 or greater.", code="invalid_quantity")
@@ -482,7 +532,14 @@ def add_or_update_cart_item(
         if remaining is None:
             cart.restaurant_id = None
         db.commit()
-        return view_cart(db, user)
+        return view_cart(
+            db,
+            user,
+            exclude_allergens=exclude_allergens,
+            use_profile_allergies=use_profile_allergies,
+            ignore_allergens=ignore_allergens,
+            ordering_for=ordering_for,
+        )
 
     if not restaurant.is_open:
         raise CommerceError(
@@ -492,12 +549,27 @@ def add_or_update_cart_item(
         )
 
     profile = _get_profile(db, user)
+    eff_diet, allergen_ctx = _effective_diet_and_allergens(
+        profile,
+        None,
+        exclude_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
+    eff_allergens = allergen_ctx["effective_allergens"]
     is_safe, reasons = check_dish_safety(
         dish,
-        diet=profile.diet if profile else None,
-        allergens=profile.allergens if profile else None,
+        diet=eff_diet,
+        allergens=eff_allergens,
     )
     if not is_safe:
+        if has_missing_allergen_metadata(dish):
+            raise CommerceError(
+                400,
+                f"ALLERGEN_INFO_UNAVAILABLE: {'; '.join(reasons)}",
+                code="allergen_info_unavailable",
+            )
         raise CommerceError(400, "; ".join(reasons), code="diet_or_allergen_blocked")
 
     if cart.restaurant_id is not None and cart.restaurant_id != restaurant.id:
@@ -520,17 +592,42 @@ def add_or_update_cart_item(
     else:
         existing_item.quantity = quantity
     db.commit()
-    return view_cart(db, user)
+    return view_cart(
+        db,
+        user,
+        exclude_allergens=exclude_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
 
 
-def view_cart(db: Session, user: User) -> dict[str, Any]:
+def view_cart(
+    db: Session,
+    user: User,
+    *,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
+) -> dict[str, Any]:
     cart = _get_or_create_cart(db, user)
     items = _load_cart_items(db, cart)
     profile = _get_profile(db, user)
+    eff_diet, allergen_ctx = _effective_diet_and_allergens(
+        profile,
+        None,
+        exclude_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
+    eff_allergens = allergen_ctx["effective_allergens"]
 
     restaurant = db.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
     subtotal = Decimal("0.00")
     serialized_items: list[dict[str, Any]] = []
+    allergen_warnings: list[str] = []
     max_prep = 0
 
     for item, dish in items:
@@ -538,6 +635,12 @@ def view_cart(db: Session, user: User) -> dict[str, Any]:
         line_total = _money(unit_price * item.quantity)
         subtotal += line_total
         max_prep = max(max_prep, dish.prep_minutes)
+        missing_allergens = has_missing_allergen_metadata(dish)
+        is_safe, reasons = check_dish_safety(dish, diet=eff_diet, allergens=eff_allergens)
+        item_warning: str | None = None
+        if not is_safe:
+            item_warning = "; ".join(reasons)
+            allergen_warnings.append(item_warning)
         serialized_items.append(
             {
                 "dish_id": dish.id,
@@ -545,6 +648,8 @@ def view_cart(db: Session, user: User) -> dict[str, Any]:
                 "veg_type": dish.veg_type,
                 "jain_friendly": dish.jain_friendly,
                 "allergens": dish.allergens,
+                "allergen_info_unavailable": missing_allergens,
+                "allergen_warning": item_warning,
                 "unit_price": float(unit_price),
                 "quantity": item.quantity,
                 "line_total": float(line_total),
@@ -571,13 +676,35 @@ def view_cart(db: Session, user: User) -> dict[str, Any]:
         "total": float(total),
         "estimated_eta_minutes": estimated_eta,
         "cart_hash": compute_cart_hash(user.id, cart.restaurant_id, items) if items else None,
+        "allergen_status": allergen_ctx["status_line"],
+        "effective_allergens": eff_allergens,
+        "allergen_warnings": allergen_warnings,
+        "ordering_for": allergen_ctx["ordering_for"],
+        "use_profile_allergies": allergen_ctx["use_profile_allergies"],
+        "profile_unchanged": True,
     }
 
 
 def _validate_cart_for_order(
     db: Session,
     user: User,
-) -> tuple[Cart, Restaurant, list[tuple[CartItem, Dish]], Profile | None, Decimal, Decimal, Decimal, int]:
+    *,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
+) -> tuple[
+    Cart,
+    Restaurant,
+    list[tuple[CartItem, Dish]],
+    Profile | None,
+    str | None,
+    dict[str, Any],
+    Decimal,
+    Decimal,
+    Decimal,
+    int,
+]:
     cart = _get_or_create_cart(db, user)
     items = _load_cart_items(db, cart)
     if not items or cart.restaurant_id is None:
@@ -594,8 +721,15 @@ def _validate_cart_for_order(
         )
 
     profile = _get_profile(db, user)
-    diet = profile.diet if profile else None
-    allergens = profile.allergens if profile else None
+    eff_diet, allergen_ctx = _effective_diet_and_allergens(
+        profile,
+        None,
+        exclude_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
+    eff_allergens = allergen_ctx["effective_allergens"]
     subtotal = Decimal("0.00")
     max_prep = 0
 
@@ -606,8 +740,14 @@ def _validate_cart_for_order(
                 "Cart contains dishes from multiple restaurants.",
                 code="multiple_restaurants",
             )
-        is_safe, reasons = check_dish_safety(dish, diet=diet, allergens=allergens)
+        is_safe, reasons = check_dish_safety(dish, diet=eff_diet, allergens=eff_allergens)
         if not is_safe:
+            if has_missing_allergen_metadata(dish):
+                raise CommerceError(
+                    400,
+                    f"ALLERGEN_INFO_UNAVAILABLE: {'; '.join(reasons)}",
+                    code="allergen_info_unavailable",
+                )
             raise CommerceError(400, "; ".join(reasons), code="diet_or_allergen_blocked")
         subtotal += _money(dish.price) * item.quantity
         max_prep = max(max_prep, dish.prep_minutes)
@@ -617,18 +757,51 @@ def _validate_cart_for_order(
     total = _money(subtotal + delivery_fee)
     eff_lat, eff_lng = _resolve_location(profile, None, None)
     _, _, eta_min = compute_eta_minutes(max_prep, restaurant, eff_lat, eff_lng)
-    return cart, restaurant, items, profile, subtotal, delivery_fee, total, eta_min
-
-
-def create_order_preview(db: Session, user: User) -> dict[str, Any]:
-    cart, restaurant, items, profile, subtotal, delivery_fee, total, eta_min = (
-        _validate_cart_for_order(db, user)
+    return (
+        cart,
+        restaurant,
+        items,
+        profile,
+        eff_diet,
+        allergen_ctx,
+        subtotal,
+        delivery_fee,
+        total,
+        eta_min,
     )
+
+
+def create_order_preview(
+    db: Session,
+    user: User,
+    *,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
+) -> dict[str, Any]:
+    (
+        cart,
+        restaurant,
+        items,
+        profile,
+        eff_diet,
+        allergen_ctx,
+        subtotal,
+        delivery_fee,
+        total,
+        eta_min,
+    ) = _validate_cart_for_order(
+        db,
+        user,
+        exclude_allergens=exclude_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
+    )
+    eff_allergens = allergen_ctx["effective_allergens"]
     cart_hash = compute_cart_hash(user.id, restaurant.id, items)
-    profile_hash = compute_profile_hash(
-        profile.diet if profile else None,
-        profile.allergens if profile else None,
-    )
+    profile_hash = compute_profile_hash(eff_diet, eff_allergens)
 
     budget_exceeded = False
     budget_warning: str | None = None
@@ -679,6 +852,12 @@ def create_order_preview(db: Session, user: User) -> dict[str, Any]:
         "budget_exceeded": budget_exceeded,
         "budget_warning": budget_warning,
         "extra_confirm_required": extra_confirm_required,
+        "allergen_status": allergen_ctx["status_line"],
+        "effective_allergens": eff_allergens,
+        "allergen_info_unavailable": any(has_missing_allergen_metadata(dish) for _, dish in items),
+        "ordering_for": allergen_ctx["ordering_for"],
+        "use_profile_allergies": allergen_ctx["use_profile_allergies"],
+        "profile_unchanged": True,
         "expires_at": _as_utc(confirmation.expires_at).isoformat(),
     }
 
@@ -736,6 +915,10 @@ def place_order(
     idempotency_key: str | None = None,
     extra_confirmed: bool = False,
     budget_acknowledged: bool = False,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
 ) -> dict[str, Any]:
     clean_conf_id = (confirmation_id or "").strip()
     if not clean_conf_id:
@@ -774,8 +957,24 @@ def place_order(
             code="confirmation_expired",
         )
 
-    cart, restaurant, items, profile, subtotal, delivery_fee, total, eta_min = (
-        _validate_cart_for_order(db, user)
+    (
+        cart,
+        restaurant,
+        items,
+        profile,
+        eff_diet,
+        allergen_ctx,
+        subtotal,
+        delivery_fee,
+        total,
+        eta_min,
+    ) = _validate_cart_for_order(
+        db,
+        user,
+        exclude_allergens=exclude_allergens,
+        use_profile_allergies=use_profile_allergies,
+        ignore_allergens=ignore_allergens,
+        ordering_for=ordering_for,
     )
     current_hash = compute_cart_hash(user.id, restaurant.id, items)
     if current_hash != confirmation.cart_hash or total != _money(confirmation.total):
@@ -785,10 +984,7 @@ def place_order(
             code="confirmation_invalidated",
         )
 
-    current_profile_hash = compute_profile_hash(
-        profile.diet if profile else None,
-        profile.allergens if profile else None,
-    )
+    current_profile_hash = compute_profile_hash(eff_diet, allergen_ctx["effective_allergens"])
     if confirmation.profile_hash is not None and current_profile_hash != confirmation.profile_hash:
         raise CommerceError(
             409,

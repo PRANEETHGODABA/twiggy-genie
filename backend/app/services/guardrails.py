@@ -64,6 +64,8 @@ _ALLERGEN_ALIASES: dict[str, str] = {
     "soybeans": "soy",
     "prawns": "shellfish",
     "shrimp": "shellfish",
+    "mushrooms": "mushroom",
+    "sesame seeds": "sesame",
 }
 
 
@@ -81,8 +83,89 @@ def normalize_allergens(allergens: list[str] | None) -> list[str]:
     return sorted(out)
 
 
+def resolve_effective_allergens(
+    profile_allergens: list[str] | None,
+    *,
+    exclude_allergens: list[str] | None = None,
+    use_profile_allergies: bool = True,
+    ignore_allergens: list[str] | None = None,
+    ordering_for: str = "self",
+) -> dict[str, Any]:
+    """Resolve active allergens for a request/session without mutating the saved profile."""
+    saved = normalize_allergens(profile_allergens)
+    extra = normalize_allergens(exclude_allergens)
+    ignored_req = normalize_allergens(ignore_allergens)
+
+    if not use_profile_allergies:
+        active_profile: list[str] = []
+        skipped_profile = list(saved)
+    elif ignored_req:
+        ignored_set = set(ignored_req)
+        active_profile = [a for a in saved if a not in ignored_set]
+        skipped_profile = [a for a in saved if a in ignored_set]
+    else:
+        active_profile = list(saved)
+        skipped_profile = []
+
+    effective = sorted(set(active_profile) | set(extra))
+    norm_ordering_for = "family_or_friend" if ordering_for == "family_or_friend" else "self"
+    is_override = (
+        norm_ordering_for == "family_or_friend"
+        or bool(extra)
+        or not use_profile_allergies
+        or bool(skipped_profile)
+    )
+
+    parts: list[str] = []
+    if not use_profile_allergies and saved:
+        parts.append("saved profile allergies skipped for this order")
+    elif skipped_profile:
+        parts.append(f"skipping saved {', '.join(skipped_profile)} for this order")
+
+    avoid_tags: list[str] = []
+    extra_set = set(extra)
+    for a in active_profile:
+        avoid_tags.append(f"{a} (profile)" if a not in extra_set else f"{a} (profile + this order)")
+    for a in extra:
+        if a not in active_profile:
+            avoid_tags.append(f"{a} (this order)")
+
+    prefix = "Ordering for family/friends — " if norm_ordering_for == "family_or_friend" else ""
+    if avoid_tags and parts:
+        status_line = f"{prefix}{'; '.join(parts)}; avoiding: {', '.join(avoid_tags)} (profile unchanged)"
+    elif avoid_tags:
+        suffix = " (profile unchanged)" if is_override else ""
+        status_line = f"{prefix}Avoiding: {', '.join(avoid_tags)}{suffix}"
+    elif parts:
+        status_line = f"{prefix}{'; '.join(parts)} (profile unchanged)"
+    else:
+        status_line = (
+            f"{prefix}No active allergen restrictions (profile unchanged)"
+            if norm_ordering_for == "family_or_friend"
+            else "No active allergen restrictions"
+        )
+
+    return {
+        "ordering_for": norm_ordering_for,
+        "profile_allergens": saved,
+        "active_profile_allergens": active_profile,
+        "session_exclude_allergens": extra,
+        "ignored_profile_allergens": skipped_profile,
+        "use_profile_allergies": use_profile_allergies,
+        "effective_allergens": effective,
+        "is_override": is_override,
+        "profile_unchanged": True,
+        "status_line": status_line,
+    }
+
+
+def has_missing_allergen_metadata(dish: Any) -> bool:
+    raw = getattr(dish, "allergens", None)
+    return raw is None or not isinstance(raw, list)
+
+
 def compute_profile_hash(diet: str | None, allergens: list[str] | None) -> str:
-    """Deterministic hash of user diet + allergen restrictions bound into confirmations."""
+    """Deterministic hash of effective diet + allergen restrictions bound into confirmations."""
     payload = {
         "diet": normalize_diet(diet),
         "allergens": normalize_allergens(allergens),
@@ -129,12 +212,10 @@ def check_dish_safety(
     dish_allergens_raw = getattr(dish, "allergens", None)
     if dish_allergens_raw is None or not isinstance(dish_allergens_raw, list):
         reasons.append(
-            f"Dish '{dish_name}' has missing/unknown allergen metadata and cannot be ordered safely."
+            f"Dish '{dish_name}' has missing/unknown allergen metadata and cannot be guaranteed allergen-free."
         )
     else:
-        dish_allergens = {
-            a.strip().lower() for a in dish_allergens_raw if isinstance(a, str) and a.strip()
-        }
+        dish_allergens = set(normalize_allergens(dish_allergens_raw))
         user_allergens = set(normalize_allergens(allergens))
         overlap = sorted(dish_allergens & user_allergens)
         if overlap:

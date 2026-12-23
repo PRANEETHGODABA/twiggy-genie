@@ -4,6 +4,7 @@ import type {
   ChatConfirmResponse,
   ChatDonePayload,
   Order,
+  OrdersListResponse,
   Profile,
   StreamErrorPayload,
   ToolTrace,
@@ -12,9 +13,27 @@ import type {
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
 
-const TOKEN_KEY = "twiggy_genie_token";
-const EMAIL_KEY = "twiggy_genie_email";
-const NAME_KEY = "twiggy_genie_name";
+export const TOKEN_KEY = "twiggy_genie_token";
+export const USER_ID_KEY = "twiggy_genie_user_id";
+export const EMAIL_KEY = "twiggy_genie_email";
+export const NAME_KEY = "twiggy_genie_name";
+export const USER_CACHE_PREFIX = "twiggy_genie_user:";
+
+const LEGACY_SHARED_KEYS = [
+  "orders",
+  "chat_history",
+  "cart",
+  "twiggy_genie_orders",
+  "twiggy_genie_chat",
+  "twiggy_genie_cart",
+];
+
+type UnauthorizedHandler = (expiredToken: string | null) => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -35,18 +54,21 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  );
+}
+
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
   return window.localStorage.getItem(TOKEN_KEY);
 }
 
-export function setStoredAuth(token: string, email: string, fullName?: string): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(TOKEN_KEY, token);
-  window.localStorage.setItem(EMAIL_KEY, email);
-  if (fullName) {
-    window.localStorage.setItem(NAME_KEY, fullName);
-  }
+export function getStoredUserId(): string | null {
+  if (typeof window === "undefined") return null;
+  return window.localStorage.getItem(USER_ID_KEY);
 }
 
 export function getStoredEmail(): string | null {
@@ -59,11 +81,117 @@ export function getStoredName(): string | null {
   return window.localStorage.getItem(NAME_KEY);
 }
 
+function purgeStorageBucket(storage: Storage): void {
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < storage.length; i += 1) {
+    const key = storage.key(i);
+    if (!key) continue;
+    if (key.startsWith(USER_CACHE_PREFIX) || LEGACY_SHARED_KEYS.includes(key)) {
+      keysToRemove.push(key);
+    }
+  }
+  for (const key of keysToRemove) {
+    storage.removeItem(key);
+  }
+}
+
+export function clearAllUserScopedStorage(): void {
+  if (typeof window === "undefined") return;
+  try {
+    purgeStorageBucket(window.localStorage);
+  } catch {
+    // Ignore storage access errors
+  }
+  try {
+    purgeStorageBucket(window.sessionStorage);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function setStoredAuth(
+  token: string,
+  userId: string | null,
+  email: string,
+  fullName?: string | null
+): void {
+  if (typeof window === "undefined") return;
+  const prevUserId = window.localStorage.getItem(USER_ID_KEY);
+  const prevEmail = window.localStorage.getItem(EMAIL_KEY);
+  const normalizedEmail = email.trim().toLowerCase();
+
+  // Always wipe previous member's cached state when switching accounts.
+  if (
+    (prevUserId && userId && prevUserId !== userId) ||
+    (prevEmail && prevEmail.toLowerCase() !== normalizedEmail)
+  ) {
+    clearAllUserScopedStorage();
+  }
+
+  window.localStorage.setItem(TOKEN_KEY, token);
+  if (userId) {
+    window.localStorage.setItem(USER_ID_KEY, userId);
+  } else {
+    window.localStorage.removeItem(USER_ID_KEY);
+  }
+  window.localStorage.setItem(EMAIL_KEY, normalizedEmail);
+
+  // Never carry over a previous member's display name when fullName is omitted.
+  const cleanedName = fullName?.trim();
+  if (cleanedName) {
+    window.localStorage.setItem(NAME_KEY, cleanedName);
+  } else {
+    window.localStorage.removeItem(NAME_KEY);
+  }
+}
+
 export function clearStoredAuth(): void {
   if (typeof window === "undefined") return;
   window.localStorage.removeItem(TOKEN_KEY);
+  window.localStorage.removeItem(USER_ID_KEY);
   window.localStorage.removeItem(EMAIL_KEY);
   window.localStorage.removeItem(NAME_KEY);
+  clearAllUserScopedStorage();
+}
+
+export function getUserCacheKey(scopeId: string, cacheName: string): string {
+  return `${USER_CACHE_PREFIX}${encodeURIComponent(scopeId)}:${cacheName}`;
+}
+
+export function readUserCache<T>(scopeId: string | null, cacheName: string): T | null {
+  if (typeof window === "undefined" || !scopeId) return null;
+  try {
+    const raw = window.localStorage.getItem(getUserCacheKey(scopeId, cacheName));
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function writeUserCache<T>(
+  scopeId: string | null,
+  cacheName: string,
+  value: T
+): void {
+  if (typeof window === "undefined" || !scopeId) return;
+  try {
+    window.localStorage.setItem(
+      getUserCacheKey(scopeId, cacheName),
+      JSON.stringify(value)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function removeUserCache(scopeId: string | null, cacheName: string): void {
+  if (typeof window === "undefined" || !scopeId) return;
+  try {
+    window.localStorage.removeItem(getUserCacheKey(scopeId, cacheName));
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 async function parseErrorResponse(res: Response): Promise<ApiError> {
@@ -74,7 +202,12 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   }
 
   let message = `Request failed (${res.status})`;
-  let code = res.status === 429 ? "rate_limited" : "api_error";
+  let code =
+    res.status === 429
+      ? "rate_limited"
+      : res.status === 401
+        ? "unauthorized"
+        : "api_error";
 
   try {
     const data = (await res.json()) as {
@@ -111,9 +244,14 @@ async function apiFetch<T>(
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
     headers,
+    cache: "no-store",
   });
   if (!res.ok) {
-    throw await parseErrorResponse(res);
+    const err = await parseErrorResponse(res);
+    if (err.status === 401 && authToken) {
+      unauthorizedHandler?.(authToken);
+    }
+    throw err;
   }
   return (await res.json()) as T;
 }
@@ -150,15 +288,20 @@ export async function login(email: string, password: string): Promise<AuthRespon
   );
 }
 
-export async function getProfile(token?: string): Promise<Profile> {
-  return apiFetch<Profile>("/api/profile", { method: "GET" }, token);
+export async function getProfile(token?: string, signal?: AbortSignal): Promise<Profile> {
+  return apiFetch<Profile>("/api/profile", { method: "GET", signal }, token);
 }
 
-export async function updateProfile(profile: Partial<Profile>, token?: string): Promise<Profile> {
+export async function updateProfile(
+  profile: Partial<Profile>,
+  token?: string,
+  signal?: AbortSignal
+): Promise<Profile> {
   return apiFetch<Profile>(
     "/api/profile",
     {
       method: "PUT",
+      signal,
       body: JSON.stringify({
         city: profile.city ?? null,
         address: profile.address ?? null,
@@ -173,19 +316,40 @@ export async function updateProfile(profile: Partial<Profile>, token?: string): 
   );
 }
 
-export async function getCart(token?: string): Promise<Cart> {
-  return apiFetch<Cart>("/api/cart", { method: "GET" }, token);
+export async function getCart(token?: string, signal?: AbortSignal): Promise<Cart> {
+  return apiFetch<Cart>("/api/cart", { method: "GET", signal }, token);
 }
 
-export async function getOrder(orderId: string, token?: string): Promise<Order> {
-  return apiFetch<Order>(`/api/orders/${encodeURIComponent(orderId)}`, { method: "GET" }, token);
+export async function listOrders(
+  token?: string,
+  signal?: AbortSignal
+): Promise<OrdersListResponse> {
+  return apiFetch<OrdersListResponse>("/api/orders", { method: "GET", signal }, token);
 }
 
-export async function cancelOrder(orderId: string, reason?: string, token?: string): Promise<Order> {
+export async function getOrder(
+  orderId: string,
+  token?: string,
+  signal?: AbortSignal
+): Promise<Order> {
+  return apiFetch<Order>(
+    `/api/orders/${encodeURIComponent(orderId)}`,
+    { method: "GET", signal },
+    token
+  );
+}
+
+export async function cancelOrder(
+  orderId: string,
+  reason?: string,
+  token?: string,
+  signal?: AbortSignal
+): Promise<Order> {
   return apiFetch<Order>(
     `/api/orders/${encodeURIComponent(orderId)}/cancel`,
     {
       method: "POST",
+      signal,
       body: JSON.stringify({ reason: reason ?? "Cancelled by user from web UI" }),
     },
     token
@@ -200,12 +364,14 @@ export async function confirmOrder(
     high_value_confirmed: boolean;
     idempotency_key?: string;
   },
-  token?: string
+  token?: string,
+  signal?: AbortSignal
 ): Promise<ChatConfirmResponse> {
   return apiFetch<ChatConfirmResponse>(
     "/api/chat/confirm",
     {
       method: "POST",
+      signal,
       body: JSON.stringify(payload),
     },
     token
@@ -216,6 +382,7 @@ export interface StreamHandlers {
   onToolCall?: (data: { tool_name: string; arguments: Record<string, unknown> }) => void;
   onToolResult?: (data: ToolTrace) => void;
   onCartUpdate?: (data: Cart) => void;
+  onProfileUpdate?: (data: Profile) => void;
   onToken?: (text: string) => void;
   onDone?: (data: ChatDonePayload) => void;
   onError?: (data: StreamErrorPayload) => void;
@@ -224,15 +391,16 @@ export interface StreamHandlers {
 export async function streamChat(
   params: { message: string; session_id?: string | null },
   handlers: StreamHandlers,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  token?: string | null
 ): Promise<void> {
-  const token = getStoredToken();
+  const authToken = token !== undefined ? token : getStoredToken();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
   };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
   }
 
   const res = await fetch(`${API_BASE_URL}/api/chat/stream`, {
@@ -243,23 +411,31 @@ export async function streamChat(
       message: params.message,
     }),
     signal,
+    cache: "no-store",
   });
 
   if (!res.ok) {
     const err = await parseErrorResponse(res);
-    handlers.onError?.({
-      code: err.code,
-      message: err.message,
-      retry_after: err.retryAfter,
-    });
+    if (err.status === 401 && authToken) {
+      unauthorizedHandler?.(authToken);
+    }
+    if (!signal?.aborted) {
+      handlers.onError?.({
+        code: err.code,
+        message: err.message,
+        retry_after: err.retryAfter,
+      });
+    }
     return;
   }
 
   if (!res.body) {
-    handlers.onError?.({
-      code: "stream_unavailable",
-      message: "Streaming response body was empty.",
-    });
+    if (!signal?.aborted) {
+      handlers.onError?.({
+        code: "stream_unavailable",
+        message: "Streaming response body was empty.",
+      });
+    }
     return;
   }
 
@@ -268,6 +444,7 @@ export async function streamChat(
   let buffer = "";
 
   const processBlock = (block: string) => {
+    if (signal?.aborted) return;
     const lines = block.split(/\r?\n/);
     let eventName = "message";
     const dataLines: string[] = [];
@@ -297,31 +474,47 @@ export async function streamChat(
       case "cart_update":
         handlers.onCartUpdate?.(parsed as Cart);
         break;
+      case "profile_updated":
+        handlers.onProfileUpdate?.(parsed as Profile);
+        break;
       case "token":
         handlers.onToken?.((parsed as { text?: string }).text ?? "");
         break;
       case "done":
         handlers.onDone?.(parsed as ChatDonePayload);
         break;
-      case "error":
-        handlers.onError?.(parsed as StreamErrorPayload);
+      case "error": {
+        const errPayload = parsed as StreamErrorPayload;
+        if (errPayload.code === "unauthorized" && authToken) {
+          unauthorizedHandler?.(authToken);
+        }
+        handlers.onError?.(errPayload);
         break;
+      }
       default:
         break;
     }
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = parts.pop() ?? "";
-    for (const part of parts) {
-      if (part.trim()) processBlock(part);
+  try {
+    while (!signal?.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        if (part.trim()) processBlock(part);
+      }
     }
-  }
-  if (buffer.trim()) {
-    processBlock(buffer);
+    if (!signal?.aborted && buffer.trim()) {
+      processBlock(buffer);
+    }
+  } finally {
+    if (signal?.aborted) {
+      void reader.cancel().catch(() => {
+        // Ignore stream cancel errors
+      });
+    }
   }
 }

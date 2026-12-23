@@ -1,6 +1,7 @@
 "use client";
 
-import { CheckCircle2, Loader2, RefreshCw, XCircle } from "lucide-react";
+import Link from "next/link";
+import { CheckCircle2, ExternalLink, Loader2, RefreshCw, XCircle } from "lucide-react";
 import { CANCELLABLE_ORDER_STATUSES, ORDER_STEPS } from "@/lib/constants";
 import type { Order } from "@/lib/types";
 
@@ -10,6 +11,7 @@ interface OrderTrackingPanelProps {
   cancelling: boolean;
   onRefresh: () => void;
   onCancel: () => void;
+  detailsHref?: string;
 }
 
 export function OrderTrackingPanel({
@@ -18,6 +20,7 @@ export function OrderTrackingPanel({
   cancelling,
   onRefresh,
   onCancel,
+  detailsHref,
 }: OrderTrackingPanelProps) {
   const isCancelled = order.status === "CANCELLED";
   const currentStepIdx = ORDER_STEPS.indexOf(order.status as (typeof ORDER_STEPS)[number]);
@@ -111,6 +114,16 @@ export function OrderTrackingPanel({
           {cancelling && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           {canCancel ? "Cancel Order" : "Cannot Cancel (Preparation Started)"}
         </button>
+      )}
+
+      {detailsHref && (
+        <Link
+          href={detailsHref}
+          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+        >
+          <ExternalLink className="h-3 w-3" />
+          View Order Details
+        </Link>
       )}
     </div>
   );

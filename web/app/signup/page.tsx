@@ -55,7 +55,7 @@ export default function SignupPage() {
         allergens,
         budget: parsedBudget !== null && !Number.isNaN(parsedBudget) ? parsedBudget : null,
       });
-      setSession(auth.token, auth.email, fullName.trim() || undefined, auth.profile);
+      setSession(auth.token, auth.user_id, auth.email, fullName.trim() || null, auth.profile ?? null);
       router.push("/chat");
     } catch (err) {
       if (err instanceof ApiError) {

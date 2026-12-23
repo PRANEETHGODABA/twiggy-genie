@@ -1,59 +1,124 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertCircle, CheckCircle2, Loader2, Plus, Save, X } from "lucide-react";
-import { ApiError, updateProfile } from "@/lib/api";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronRight,
+  Loader2,
+  Plus,
+  ReceiptText,
+  Save,
+  User as UserIcon,
+  X,
+} from "lucide-react";
+import {
+  ApiError,
+  isAbortError,
+  listOrders,
+  readUserCache,
+  updateProfile,
+  writeUserCache,
+} from "@/lib/api";
 import { CITIES, COMMON_ALLERGENS, DIET_OPTIONS } from "@/lib/constants";
-import type { DietOption } from "@/lib/types";
+import type { DietOption, Order } from "@/lib/types";
 import { useAuth } from "@/components/AuthProvider";
 import { Navbar } from "@/components/Navbar";
 
-export default function ProfilePage() {
-  const router = useRouter();
-  const { token, hydrated, profile, setProfile, refreshProfile } = useAuth();
+function ProfileWorkspace() {
+  const {
+    token,
+    userId,
+    email,
+    fullName,
+    memberKey,
+    profile,
+    setProfile,
+    refreshProfile,
+    createRequestController,
+  } = useAuth();
 
-  const [city, setCity] = useState<string>(CITIES[0]);
-  const [address, setAddress] = useState("");
-  const [diet, setDiet] = useState<DietOption>("veg");
-  const [allergens, setAllergens] = useState<string[]>([]);
+  const [city, setCity] = useState<string>(profile?.city || CITIES[0]);
+  const [address, setAddress] = useState(profile?.address || "");
+  const [diet, setDiet] = useState<DietOption>((profile?.diet as DietOption) || "veg");
+  const [allergens, setAllergens] = useState<string[]>(profile?.allergens || []);
   const [customAllergen, setCustomAllergen] = useState("");
-  const [budget, setBudget] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [budget, setBudget] = useState(profile?.budget != null ? String(profile.budget) : "");
+  const [loading, setLoading] = useState(!profile);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [recentOrders, setRecentOrders] = useState<Order[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(true);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
   useEffect(() => {
-    if (!hydrated) return;
-    if (!token) {
-      router.replace("/login");
-      return;
-    }
-    refreshProfile()
-      .then((p) => {
-        if (p) {
-          setCity(p.city || CITIES[0]);
-          setAddress(p.address || "");
-          setDiet((p.diet as DietOption) || "veg");
-          setAllergens(p.allergens || []);
-          setBudget(p.budget != null ? String(p.budget) : "");
-        }
-      })
-      .catch((err) => {
-        setError(err instanceof ApiError ? err.message : "Failed to load profile.");
-      })
-      .finally(() => setLoading(false));
-  }, [hydrated, token, router, refreshProfile]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
-    if (!profile) return;
-    setCity(profile.city || CITIES[0]);
-    setAddress(profile.address || "");
-    setDiet((profile.diet as DietOption) || "veg");
-    setAllergens(profile.allergens || []);
-    setBudget(profile.budget != null ? String(profile.budget) : "");
-  }, [profile]);
+    if (!token || !memberKey) return;
+
+    const { controller: profileCtrl, cleanup: cleanupProfile } = createRequestController();
+    refreshProfile(profileCtrl.signal)
+      .then((p) => {
+        if (profileCtrl.signal.aborted || !mountedRef.current || !p) return;
+        setCity(p.city || CITIES[0]);
+        setAddress(p.address || "");
+        setDiet((p.diet as DietOption) || "veg");
+        setAllergens(p.allergens || []);
+        setBudget(p.budget != null ? String(p.budget) : "");
+      })
+      .catch((err) => {
+        if (isAbortError(err) || !mountedRef.current) return;
+        setError(err instanceof ApiError ? err.message : "Failed to load profile.");
+      })
+      .finally(() => {
+        cleanupProfile();
+        if (mountedRef.current) setLoading(false);
+      });
+
+    const cachedOrders = readUserCache<Order[]>(memberKey, "orders");
+    if (Array.isArray(cachedOrders)) {
+      const scoped = userId
+        ? cachedOrders.filter((o) => !o.user_id || o.user_id === userId)
+        : cachedOrders;
+      setRecentOrders(scoped.slice(0, 5));
+    }
+
+    const { controller: ordersCtrl, cleanup: cleanupOrders } = createRequestController();
+    listOrders(token, ordersCtrl.signal)
+      .then((res) => {
+        if (ordersCtrl.signal.aborted || !mountedRef.current) return;
+        const scoped = userId
+          ? res.orders.filter((o) => !o.user_id || o.user_id === userId)
+          : res.orders;
+        writeUserCache(memberKey, "orders", scoped);
+        setRecentOrders(scoped.slice(0, 5));
+      })
+      .catch((err) => {
+        if (isAbortError(err) || !mountedRef.current) return;
+        setOrdersError(err instanceof ApiError ? err.message : "Failed to load recent orders.");
+      })
+      .finally(() => {
+        cleanupOrders();
+        if (mountedRef.current) setOrdersLoading(false);
+      });
+
+    return () => {
+      profileCtrl.abort();
+      cleanupProfile();
+      ordersCtrl.abort();
+      cleanupOrders();
+    };
+  }, [token, memberKey, userId, refreshProfile, createRequestController]);
 
   const toggleAllergen = (item: string) => {
     setAllergens((prev) =>
@@ -72,25 +137,36 @@ export default function ProfilePage() {
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (!token) return;
     setError(null);
     setToast(null);
     setSaving(true);
+    const { controller, cleanup } = createRequestController();
     try {
       const parsedBudget = budget.trim() ? Number(budget) : null;
-      const updated = await updateProfile({
-        city,
-        address: address.trim() || null,
-        diet,
-        allergens,
-        budget: parsedBudget !== null && !Number.isNaN(parsedBudget) ? parsedBudget : null,
-      });
+      const updated = await updateProfile(
+        {
+          city,
+          address: address.trim() || null,
+          diet,
+          allergens,
+          budget: parsedBudget !== null && !Number.isNaN(parsedBudget) ? parsedBudget : null,
+        },
+        token,
+        controller.signal
+      );
+      if (controller.signal.aborted || !mountedRef.current) return;
       setProfile(updated);
       setToast("Preferences saved. Future Genie searches and guardrails updated.");
-      window.setTimeout(() => setToast(null), 4000);
+      window.setTimeout(() => {
+        if (mountedRef.current) setToast(null);
+      }, 4000);
     } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
       setError(err instanceof ApiError ? err.message : "Failed to save profile.");
     } finally {
-      setSaving(false);
+      cleanup();
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -101,8 +177,13 @@ export default function ProfilePage() {
   return (
     <div className="min-h-screen">
       <Navbar />
-      <main className="mx-auto max-w-2xl px-4 py-8">
+      <main className="mx-auto max-w-2xl space-y-6 px-4 py-8">
         <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-8">
+          <div className="mb-3 inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-3 py-1 text-xs font-semibold text-brand-700 dark:bg-brand-950/60 dark:text-brand-300">
+            <UserIcon className="h-3.5 w-3.5" />
+            <span>{fullName ? `${fullName} · ${email ?? ""}` : email ?? "Signed-in member"}</span>
+          </div>
+
           <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
             Profile &amp; Safety Preferences
           </h1>
@@ -274,7 +355,101 @@ export default function ProfilePage() {
             </form>
           )}
         </div>
+
+        {/* Member-scoped Recent Orders */}
+        <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-8">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ReceiptText className="h-4 w-4 text-brand-500" />
+              <h2 className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
+                Recent Orders
+              </h2>
+            </div>
+            <Link
+              href="/orders"
+              className="text-xs font-semibold text-brand-600 hover:underline dark:text-brand-400"
+            >
+              View all
+            </Link>
+          </div>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Recent orders placed under {fullName || email || "your account"}.
+          </p>
+
+          {ordersError && (
+            <div className="mt-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{ordersError}</span>
+            </div>
+          )}
+
+          {ordersLoading && recentOrders.length === 0 ? (
+            <div className="mt-4 space-y-2">
+              <div className="shimmer-line h-12 animate-shimmer rounded-xl" />
+              <div className="shimmer-line h-12 animate-shimmer rounded-xl" />
+            </div>
+          ) : recentOrders.length === 0 ? (
+            <p className="mt-4 text-xs text-slate-500 dark:text-slate-400">
+              No orders yet for this account.
+            </p>
+          ) : (
+            <ul className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+              {recentOrders.map((order) => (
+                <li key={order.order_id} className="py-3">
+                  <Link
+                    href={`/orders/${encodeURIComponent(order.order_id)}`}
+                    className="flex items-center justify-between gap-3 rounded-xl p-1.5 transition hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                          #{order.order_id.slice(0, 8)}
+                        </span>
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          {order.status.replaceAll("_", " ")}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
+                        {order.items.map((i) => `${i.quantity}× ${i.dish_name}`).join(", ")}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                        ₹{order.total.toFixed(2)}
+                      </span>
+                      <ChevronRight className="h-4 w-4 text-slate-400" />
+                    </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       </main>
     </div>
   );
+}
+
+export default function ProfilePage() {
+  const router = useRouter();
+  const { token, hydrated, memberKey, sessionEpoch } = useAuth();
+
+  useEffect(() => {
+    if (hydrated && !token) {
+      router.replace("/login");
+    }
+  }, [hydrated, token, router]);
+
+  if (!hydrated || !token) {
+    return (
+      <div className="min-h-screen">
+        <Navbar />
+        <main className="mx-auto max-w-2xl px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+          {hydrated ? "Redirecting to sign in..." : "Loading your session..."}
+        </main>
+      </div>
+    );
+  }
+
+  return <ProfileWorkspace key={`${memberKey ?? "session"}-${sessionEpoch}`} />;
 }

@@ -93,6 +93,25 @@ export function OrderPreviewCard({
         Estimated delivery: {preview.estimated_eta_minutes} min
       </p>
 
+      {preview.allergen_status && (
+        <div
+          className={`mt-2.5 rounded-xl border px-2.5 py-2 text-[11px] leading-snug ${
+            preview.ordering_for === "family_or_friend" || preview.use_profile_allergies === false
+              ? "border-amber-200 bg-amber-50/80 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+              : "border-emerald-200 bg-emerald-50/70 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300"
+          }`}
+        >
+          {preview.allergen_status}
+        </div>
+      )}
+
+      {preview.allergen_info_unavailable && (
+        <div className="mt-2 flex items-start gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>Allergen metadata is unavailable for one or more items; cannot be guaranteed allergen-free.</span>
+        </div>
+      )}
+
       {preview.budget_exceeded && (
         <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
           <input

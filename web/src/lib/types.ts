@@ -18,12 +18,27 @@ export interface AuthResponse {
   profile?: Profile;
 }
 
+export interface OrderingContext {
+  ordering_for: "self" | "family_or_friend" | string;
+  profile_allergens: string[];
+  active_profile_allergens?: string[];
+  session_exclude_allergens: string[];
+  ignored_profile_allergens: string[];
+  use_profile_allergies: boolean;
+  effective_allergens: string[];
+  is_override: boolean;
+  profile_unchanged: boolean;
+  status_line: string;
+}
+
 export interface CartItem {
   dish_id: string;
   name: string;
   veg_type: string;
   jain_friendly: boolean;
   allergens: string[] | null;
+  allergen_info_unavailable?: boolean;
+  allergen_warning?: string | null;
   unit_price: number;
   quantity: number;
   line_total: number;
@@ -32,6 +47,7 @@ export interface CartItem {
 
 export interface Cart {
   cart_id?: string;
+  user_id?: string;
   restaurant_id: string | null;
   restaurant_name?: string | null;
   restaurant_is_open?: boolean | null;
@@ -41,6 +57,12 @@ export interface Cart {
   total: number;
   estimated_eta_minutes?: number | null;
   cart_hash?: string | null;
+  allergen_status?: string | null;
+  effective_allergens?: string[];
+  allergen_warnings?: string[];
+  ordering_for?: string | null;
+  use_profile_allergies?: boolean | null;
+  profile_unchanged?: boolean | null;
 }
 
 export interface PreviewItem {
@@ -65,6 +87,12 @@ export interface PendingConfirmation {
   budget_exceeded: boolean;
   budget_warning: string | null;
   extra_confirm_required: boolean;
+  allergen_status?: string | null;
+  effective_allergens?: string[];
+  allergen_info_unavailable?: boolean;
+  ordering_for?: string | null;
+  use_profile_allergies?: boolean | null;
+  profile_unchanged?: boolean | null;
   expires_at: string;
 }
 
@@ -84,6 +112,7 @@ export interface OrderEvent {
 
 export interface Order {
   order_id: string;
+  user_id?: string;
   restaurant_id: string;
   confirmation_id: string;
   idempotency_key: string | null;
@@ -98,6 +127,27 @@ export interface Order {
   events: OrderEvent[];
   created_at: string;
   updated_at: string;
+}
+
+export interface OrdersListResponse {
+  orders: Order[];
+  count: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  toolCalls: ToolTrace[];
+  pending?: boolean;
+}
+
+export interface CachedChatState {
+  sessionId: string | null;
+  messages: ChatMessage[];
+  pendingConfirmation: PendingConfirmation | null;
+  activeOrderId: string | null;
+  orderingContext?: OrderingContext | null;
 }
 
 export interface ToolTrace {
@@ -124,6 +174,9 @@ export interface ChatDonePayload {
   tool_calls: ToolTrace[];
   cart: Cart | null;
   pending_confirmation: PendingConfirmation | null;
+  profile_updated?: boolean;
+  updated_profile?: Profile | null;
+  ordering_context?: OrderingContext | null;
   usage: ChatUsage;
 }
 

@@ -302,6 +302,8 @@ def test_mcp_lists_all_8_required_tools_without_user_id_param(mcp_env):
     by_name = {t["name"]: t for t in tools}
 
     expected = {
+        "get_profile",
+        "update_profile",
         "search_restaurants",
         "get_menu",
         "add_to_cart",

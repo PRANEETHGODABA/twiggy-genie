@@ -5,6 +5,22 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class ProfileOutput(BaseModel):
+    city: str | None = None
+    address: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    diet: str | None = None
+    allergens: list[str] = Field(default_factory=list)
+    budget: float | None = None
+
+
+class UpdateProfileOutput(ProfileOutput):
+    added_allergies: list[str] = Field(default_factory=list)
+    removed_allergies: list[str] = Field(default_factory=list)
+    profile_updated: bool = True
+
+
 class RestaurantItem(BaseModel):
     id: str
     name: str
@@ -39,6 +55,8 @@ class DishItem(BaseModel):
     jain_friendly: bool
     spice_level: int
     allergens: list[str] | None = None
+    allergen_info_unavailable: bool = False
+    allergen_warning: str | None = None
     price: float
     prep_minutes: int
     rating: float
@@ -52,6 +70,11 @@ class DishItem(BaseModel):
 class GetMenuOutput(BaseModel):
     restaurant: RestaurantItem
     dishes: list[DishItem]
+    allergen_status: str | None = None
+    effective_allergens: list[str] = Field(default_factory=list)
+    ordering_for: str | None = None
+    use_profile_allergies: bool | None = None
+    profile_unchanged: bool | None = None
 
 
 class CartItemOutput(BaseModel):
@@ -60,6 +83,8 @@ class CartItemOutput(BaseModel):
     veg_type: str
     jain_friendly: bool
     allergens: list[str] | None = None
+    allergen_info_unavailable: bool = False
+    allergen_warning: str | None = None
     unit_price: float
     quantity: int
     line_total: float
@@ -77,6 +102,12 @@ class CartOutput(BaseModel):
     total: float
     estimated_eta_minutes: int | None = None
     cart_hash: str | None = None
+    allergen_status: str | None = None
+    effective_allergens: list[str] = Field(default_factory=list)
+    allergen_warnings: list[str] = Field(default_factory=list)
+    ordering_for: str | None = None
+    use_profile_allergies: bool | None = None
+    profile_unchanged: bool | None = None
 
 
 class PreviewItemOutput(BaseModel):
@@ -101,6 +132,12 @@ class PreviewOrderOutput(BaseModel):
     budget_exceeded: bool
     budget_warning: str | None = None
     extra_confirm_required: bool
+    allergen_status: str | None = None
+    effective_allergens: list[str] = Field(default_factory=list)
+    allergen_info_unavailable: bool = False
+    ordering_for: str | None = None
+    use_profile_allergies: bool | None = None
+    profile_unchanged: bool | None = None
     expires_at: str
 
 

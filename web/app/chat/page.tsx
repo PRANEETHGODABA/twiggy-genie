@@ -1,14 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Bot,
+  CheckCircle2,
   Loader2,
   Mic,
   MicOff,
+  RotateCcw,
   Send,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
   User as UserIcon,
@@ -20,24 +24,27 @@ import {
   confirmOrder,
   getCart,
   getOrder,
+  isAbortError,
+  readUserCache,
+  removeUserCache,
   streamChat,
+  writeUserCache,
 } from "@/lib/api";
 import { STARTER_PROMPTS } from "@/lib/constants";
-import type { Cart, Order, PendingConfirmation, ToolTrace } from "@/lib/types";
+import type {
+  CachedChatState,
+  Cart,
+  ChatMessage,
+  Order,
+  OrderingContext,
+  PendingConfirmation,
+} from "@/lib/types";
 import { useAuth } from "@/components/AuthProvider";
 import { CartPanel } from "@/components/CartPanel";
 import { Navbar } from "@/components/Navbar";
 import { OrderPreviewCard } from "@/components/OrderPreviewCard";
 import { OrderTrackingPanel } from "@/components/OrderTrackingPanel";
 import { ToolCallDrawer } from "@/components/ToolCallDrawer";
-
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  toolCalls: ToolTrace[];
-  pending?: boolean;
-}
 
 interface SpeechRecognitionAlternative {
   transcript: string;
@@ -72,9 +79,17 @@ interface SpeechRecognitionWindow extends Window {
   webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
 }
 
-export default function ChatPage() {
-  const router = useRouter();
-  const { token, hydrated, profile } = useAuth();
+function ChatWorkspace() {
+  const {
+    token,
+    userId,
+    email,
+    fullName,
+    memberKey,
+    profile,
+    setProfile,
+    createRequestController,
+  } = useAuth();
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -87,6 +102,9 @@ export default function ChatPage() {
   const [cart, setCart] = useState<Cart | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [activeOrder, setActiveOrder] = useState<Order | null>(null);
+  const [orderingContext, setOrderingContext] = useState<OrderingContext | null>(null);
+  const [profileUpdatedToast, setProfileUpdatedToast] = useState(false);
+  const [cacheLoaded, setCacheLoaded] = useState(false);
 
   const [confirming, setConfirming] = useState(false);
   const [refreshingOrder, setRefreshingOrder] = useState(false);
@@ -102,26 +120,14 @@ export default function ChatPage() {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!hydrated) return;
-    if (!token) {
-      router.replace("/login");
-      return;
-    }
-    getCart(token)
-      .then((c) => setCart(c))
-      .catch(() => {
-        // Ignore initial empty cart fetch issues
-      });
-  }, [hydrated, token, router]);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streaming, activeToolName]);
-
-  useEffect(
-    () => () => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
       const recognition = recognitionRef.current;
       if (recognition) {
         recognition.onresult = null;
@@ -129,9 +135,100 @@ export default function ChatPage() {
         recognition.onend = null;
         recognition.stop();
       }
-    },
-    []
-  );
+    };
+  }, []);
+
+  // Load strictly member-scoped cache and refresh live cart/active order from backend.
+  useEffect(() => {
+    if (!token || !memberKey) return;
+
+    const cachedChat = readUserCache<CachedChatState>(memberKey, "chat");
+    if (cachedChat) {
+      setSessionId(cachedChat.sessionId ?? null);
+      setMessages(Array.isArray(cachedChat.messages) ? cachedChat.messages : []);
+      setPendingConfirmation(cachedChat.pendingConfirmation ?? null);
+      setOrderingContext(cachedChat.orderingContext ?? null);
+    }
+
+    const cachedCart = readUserCache<Cart>(memberKey, "cart");
+    if (cachedCart && (!cachedCart.user_id || !userId || cachedCart.user_id === userId)) {
+      setCart(cachedCart);
+    }
+    setCacheLoaded(true);
+
+    const { controller: cartCtrl, cleanup: cleanupCart } = createRequestController();
+    getCart(token, cartCtrl.signal)
+      .then((freshCart) => {
+        if (cartCtrl.signal.aborted || !mountedRef.current) return;
+        if (freshCart.user_id && userId && freshCart.user_id !== userId) return;
+        setCart(freshCart);
+        writeUserCache(memberKey, "cart", freshCart);
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        // Ignore initial empty cart fetch issues; 401 handled globally
+      })
+      .finally(cleanupCart);
+
+    let cleanupOrder: (() => void) | undefined;
+    let orderCtrl: AbortController | undefined;
+    if (cachedChat?.activeOrderId) {
+      const created = createRequestController();
+      orderCtrl = created.controller;
+      cleanupOrder = created.cleanup;
+      getOrder(cachedChat.activeOrderId, token, orderCtrl.signal)
+        .then((freshOrder) => {
+          if (orderCtrl?.signal.aborted || !mountedRef.current) return;
+          if (freshOrder.user_id && userId && freshOrder.user_id !== userId) return;
+          setActiveOrder(freshOrder);
+        })
+        .catch((err) => {
+          if (isAbortError(err)) return;
+          setActiveOrder(null);
+        })
+        .finally(() => cleanupOrder?.());
+    }
+
+    return () => {
+      cartCtrl.abort();
+      cleanupCart();
+      orderCtrl?.abort();
+      cleanupOrder?.();
+    };
+  }, [token, memberKey, userId, createRequestController]);
+
+  // Persist chat history strictly under the current member's unique key.
+  useEffect(() => {
+    if (!cacheLoaded || !memberKey || !token) return;
+    const payload: CachedChatState = {
+      sessionId,
+      messages: messages.map((m) => (m.pending ? { ...m, pending: false } : m)),
+      pendingConfirmation,
+      activeOrderId: activeOrder?.order_id ?? null,
+      orderingContext,
+    };
+    writeUserCache(memberKey, "chat", payload);
+  }, [cacheLoaded, memberKey, token, sessionId, messages, pendingConfirmation, activeOrder, orderingContext]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, streaming, activeToolName]);
+
+  const handleNewChat = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setActiveToolName(null);
+    setSessionId(null);
+    setMessages([]);
+    setPendingConfirmation(null);
+    setOrderingContext(null);
+    setProfileUpdatedToast(false);
+    setErrorBanner(null);
+    if (memberKey) {
+      removeUserCache(memberKey, "chat");
+    }
+  }, [memberKey]);
 
   const toggleVoiceInput = useCallback(() => {
     setSpeechError(null);
@@ -187,7 +284,9 @@ export default function ChatPage() {
       recognitionRef.current = null;
       setIsListening(false);
       setSpeechError(
-        error instanceof Error ? `Unable to start voice input: ${error.message}` : "Unable to start voice input."
+        error instanceof Error
+          ? `Unable to start voice input: ${error.message}`
+          : "Unable to start voice input."
       );
     }
   }, []);
@@ -195,7 +294,7 @@ export default function ChatPage() {
   const sendMessage = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
-      if (!text || streaming) return;
+      if (!text || streaming || !token || !memberKey) return;
 
       setErrorBanner(null);
       setInput("");
@@ -211,7 +310,7 @@ export default function ChatPage() {
         { id: assistantMsgId, role: "assistant", content: "", toolCalls: [], pending: true },
       ]);
 
-      const controller = new AbortController();
+      const { controller, cleanup } = createRequestController();
       abortRef.current = controller;
 
       try {
@@ -219,9 +318,11 @@ export default function ChatPage() {
           { message: text, session_id: sessionId },
           {
             onToolCall: (data) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
               setActiveToolName(data.tool_name);
             },
             onToolResult: (trace) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
               setActiveToolName(null);
               setMessages((prev) =>
                 prev.map((m) =>
@@ -230,9 +331,20 @@ export default function ChatPage() {
               );
             },
             onCartUpdate: (updatedCart) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              if (updatedCart.user_id && userId && updatedCart.user_id !== userId) return;
               setCart(updatedCart);
+              writeUserCache(memberKey, "cart", updatedCart);
+            },
+            onProfileUpdate: (updatedProfile) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
+              const syncedProfile = userId ? { ...updatedProfile, user_id: userId } : updatedProfile;
+              setProfile(syncedProfile);
+              writeUserCache(memberKey, "profile", syncedProfile);
+              setProfileUpdatedToast(true);
             },
             onToken: (chunk) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantMsgId
@@ -242,9 +354,26 @@ export default function ChatPage() {
               );
             },
             onDone: (payload) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
               setSessionId(payload.session_id);
-              if (payload.cart !== undefined) setCart(payload.cart);
+              if (payload.cart !== undefined && payload.cart !== null) {
+                if (!payload.cart.user_id || !userId || payload.cart.user_id === userId) {
+                  setCart(payload.cart);
+                  writeUserCache(memberKey, "cart", payload.cart);
+                }
+              }
               setPendingConfirmation(payload.pending_confirmation ?? null);
+              if (payload.ordering_context !== undefined) {
+                setOrderingContext(payload.ordering_context ?? null);
+              }
+              if (payload.profile_updated && payload.updated_profile) {
+                const syncedProfile = userId
+                  ? { ...payload.updated_profile, user_id: userId }
+                  : payload.updated_profile;
+                setProfile(syncedProfile);
+                writeUserCache(memberKey, "profile", syncedProfile);
+                setProfileUpdatedToast(true);
+              }
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantMsgId
@@ -260,6 +389,7 @@ export default function ChatPage() {
               );
             },
             onError: (err) => {
+              if (controller.signal.aborted || !mountedRef.current) return;
               const isRateLimit = err.code === "rate_limited";
               setErrorBanner({
                 message: err.message,
@@ -281,21 +411,27 @@ export default function ChatPage() {
               );
             },
           },
-          controller.signal
+          controller.signal,
+          token
         );
       } catch (err) {
-        if ((err as Error).name !== "AbortError") {
+        if (!isAbortError(err) && mountedRef.current) {
           setErrorBanner({
             message: err instanceof Error ? err.message : "Network error while streaming.",
           });
         }
       } finally {
-        setActiveToolName(null);
-        setStreaming(false);
-        abortRef.current = null;
+        cleanup();
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        if (mountedRef.current) {
+          setActiveToolName(null);
+          setStreaming(false);
+        }
       }
     },
-    [sessionId, streaming]
+    [sessionId, streaming, token, memberKey, userId, setProfile, createRequestController]
   );
 
   const handleSubmit = (e: FormEvent) => {
@@ -307,18 +443,25 @@ export default function ChatPage() {
     budgetAcknowledged: boolean;
     highValueConfirmed: boolean;
   }) => {
-    if (!sessionId || !pendingConfirmation) return;
+    if (!sessionId || !pendingConfirmation || !token || !memberKey) return;
     setErrorBanner(null);
     setConfirming(true);
+    const { controller, cleanup } = createRequestController();
     try {
-      const res = await confirmOrder({
-        session_id: sessionId,
-        confirmation_id: pendingConfirmation.confirmation_id,
-        budget_acknowledged: opts.budgetAcknowledged,
-        high_value_confirmed: opts.highValueConfirmed,
-      });
+      const res = await confirmOrder(
+        {
+          session_id: sessionId,
+          confirmation_id: pendingConfirmation.confirmation_id,
+          budget_acknowledged: opts.budgetAcknowledged,
+          high_value_confirmed: opts.highValueConfirmed,
+        },
+        token,
+        controller.signal
+      );
+      if (controller.signal.aborted || !mountedRef.current) return;
       setActiveOrder(res.order);
       setCart(res.cart);
+      writeUserCache(memberKey, "cart", res.cart);
       setPendingConfirmation(null);
       setMessages((prev) => [
         ...prev,
@@ -331,43 +474,53 @@ export default function ChatPage() {
       ]);
       setMobileDrawerOpen(true);
     } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
       setErrorBanner({
         message: err instanceof ApiError ? err.message : "Failed to confirm order.",
         isRateLimit: err instanceof ApiError && err.status === 429,
         retryAfter: err instanceof ApiError ? err.retryAfter : null,
       });
     } finally {
-      setConfirming(false);
+      cleanup();
+      if (mountedRef.current) setConfirming(false);
     }
   };
 
   const handleRefreshOrder = async () => {
-    if (!activeOrder) return;
+    if (!activeOrder || !token) return;
     setRefreshingOrder(true);
+    const { controller, cleanup } = createRequestController();
     try {
-      const latest = await getOrder(activeOrder.order_id);
+      const latest = await getOrder(activeOrder.order_id, token, controller.signal);
+      if (controller.signal.aborted || !mountedRef.current) return;
       setActiveOrder(latest);
     } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
       setErrorBanner({
         message: err instanceof ApiError ? err.message : "Failed to refresh order status.",
       });
     } finally {
-      setRefreshingOrder(false);
+      cleanup();
+      if (mountedRef.current) setRefreshingOrder(false);
     }
   };
 
   const handleCancelOrder = async () => {
-    if (!activeOrder) return;
+    if (!activeOrder || !token) return;
     setCancellingOrder(true);
+    const { controller, cleanup } = createRequestController();
     try {
-      const updated = await cancelOrder(activeOrder.order_id);
+      const updated = await cancelOrder(activeOrder.order_id, undefined, token, controller.signal);
+      if (controller.signal.aborted || !mountedRef.current) return;
       setActiveOrder(updated);
     } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
       setErrorBanner({
         message: err instanceof ApiError ? err.message : "Unable to cancel order.",
       });
     } finally {
-      setCancellingOrder(false);
+      cleanup();
+      if (mountedRef.current) setCancellingOrder(false);
     }
   };
 
@@ -390,8 +543,15 @@ export default function ChatPage() {
           cancelling={cancellingOrder}
           onRefresh={handleRefreshOrder}
           onCancel={handleCancelOrder}
+          detailsHref={`/orders/${encodeURIComponent(activeOrder.order_id)}`}
         />
       )}
+      <Link
+        href="/orders"
+        className="flex w-full items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+      >
+        View All Your Orders
+      </Link>
     </div>
   );
 
@@ -418,34 +578,54 @@ export default function ChatPage() {
       <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 px-4 py-4 lg:grid-cols-[1fr_340px]">
         {/* Chat Column */}
         <section className="flex min-h-[calc(100vh-5.5rem)] flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          {profile && (
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300">
-              <span className="font-medium text-slate-500 dark:text-slate-400">Guardrails:</span>
-              {profile.city && (
-                <span className="rounded-full bg-white px-2 py-0.5 shadow-sm dark:bg-slate-800">
-                  {profile.city}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(fullName || email) && (
+                <span className="rounded-full bg-brand-50 px-2 py-0.5 font-semibold text-brand-700 dark:bg-brand-950/60 dark:text-brand-300">
+                  {fullName ? `${fullName} (${email ?? ""})` : email}
                 </span>
               )}
-              {profile.diet && (
-                <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium capitalize text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                  {profile.diet}
-                </span>
-              )}
-              {profile.allergens?.map((a) => (
-                <span
-                  key={a}
-                  className="rounded-full bg-red-50 px-2 py-0.5 font-medium capitalize text-red-700 dark:bg-red-950/60 dark:text-red-300"
-                >
-                  no {a.replace("_", " ")}
-                </span>
-              ))}
-              {profile.budget != null && (
-                <span className="rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                  ≤ ₹{profile.budget}
-                </span>
+              {profile && (
+                <>
+                  <span className="font-medium text-slate-500 dark:text-slate-400">Guardrails:</span>
+                  {profile.city && (
+                    <span className="rounded-full bg-white px-2 py-0.5 shadow-sm dark:bg-slate-800">
+                      {profile.city}
+                    </span>
+                  )}
+                  {profile.diet && (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium capitalize text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      {profile.diet}
+                    </span>
+                  )}
+                  {profile.allergens?.map((a) => (
+                    <span
+                      key={a}
+                      className="rounded-full bg-red-50 px-2 py-0.5 font-medium capitalize text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                    >
+                      no {a.replace("_", " ")}
+                    </span>
+                  ))}
+                  {profile.budget != null && (
+                    <span className="rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                      ≤ ₹{profile.budget}
+                    </span>
+                  )}
+                </>
               )}
             </div>
-          )}
+
+            {messages.length > 0 && (
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <RotateCcw className="h-3 w-3" />
+                New chat
+              </button>
+            )}
+          </div>
 
           {errorBanner && (
             <div
@@ -562,6 +742,49 @@ export default function ChatPage() {
             onSubmit={handleSubmit}
             className="border-t border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900"
           >
+            {profileUpdatedToast && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  Profile updated —{" "}
+                  <Link href="/profile" className="font-semibold underline hover:no-underline">
+                    view in /profile
+                  </Link>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setProfileUpdatedToast(false)}
+                  aria-label="Dismiss profile updated notice"
+                  className="rounded p-0.5 opacity-70 hover:opacity-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            <div className="mb-2 flex flex-wrap items-center gap-1.5">
+              {orderingContext?.is_override ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                  <ShieldCheck className="h-3 w-3 shrink-0" />
+                  <span>
+                    Custom order ({orderingContext.ordering_for === "family_or_friend" ? "family/friend" : "this order"}):{" "}
+                    {orderingContext.effective_allergens.length > 0
+                      ? `avoiding ${orderingContext.effective_allergens.join(", ")}`
+                      : "no active allergens"}{" "}
+                    · profile unchanged
+                  </span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300">
+                  <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-500" />
+                  <span>
+                    Using profile allergies
+                    {profile?.allergens?.length ? `: ${profile.allergens.join(", ")}` : " (none saved)"}
+                  </span>
+                </span>
+              )}
+            </div>
+
             <div className="flex items-center gap-2">
               <input
                 type="text"
@@ -645,4 +868,28 @@ export default function ChatPage() {
       )}
     </div>
   );
+}
+
+export default function ChatPage() {
+  const router = useRouter();
+  const { token, hydrated, memberKey, sessionEpoch } = useAuth();
+
+  useEffect(() => {
+    if (hydrated && !token) {
+      router.replace("/login");
+    }
+  }, [hydrated, token, router]);
+
+  if (!hydrated || !token) {
+    return (
+      <div className="min-h-screen">
+        <Navbar />
+        <main className="mx-auto max-w-7xl px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+          {hydrated ? "Redirecting to sign in..." : "Loading your session..."}
+        </main>
+      </div>
+    );
+  }
+
+  return <ChatWorkspace key={`${memberKey ?? "session"}-${sessionEpoch}`} />;
 }

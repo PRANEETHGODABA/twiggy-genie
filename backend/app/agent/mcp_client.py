@@ -58,6 +58,12 @@ def _summarize_tool_result(tool_name: str, is_error: bool, result: Any) -> str:
             f"budget_exceeded={result.get('budget_exceeded')}, "
             f"extra_confirm={result.get('extra_confirm_required')}"
         )
+    if tool_name == "get_profile":
+        allergens = ", ".join(result.get("allergens") or []) or "none"
+        return f"Profile loaded (diet={result.get('diet') or 'unset'}, allergens={allergens})"
+    if tool_name == "update_profile":
+        allergens = ", ".join(result.get("allergens") or []) or "none"
+        return f"Profile saved (diet={result.get('diet') or 'unset'}, allergens={allergens})"
     if tool_name in ("place_order", "track_order", "cancel_order"):
         return f"Order {result.get('order_id', '')[:8]}... status={result.get('status')}"
     return json.dumps(result)[:240]
