@@ -173,3 +173,58 @@ Outputs:
 
 - **Backend (Render / Railway / Fly.io):** Use [render.yaml](render.yaml), [backend/Dockerfile](backend/Dockerfile), or [backend/Procfile](backend/Procfile). Startup runs `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `ALLOWED_ORIGINS` (your Vercel URL), `LLM_PROVIDER`, `GEMINI_API_KEY` / `GROQ_API_KEY`, and `JWT_SECRET`.
 - **Frontend (Vercel):** Set Root Directory to `web/` and configure `NEXT_PUBLIC_API_URL` to your deployed backend URL.
+
+
+---
+
+## Additional Features & Updates (Dec 2026)
+
+> Note: Earlier sections above describe the initial 8-tool / `gemini-2.5-flash` scaffold; this appended section reflects the latest implemented features without modifying prior documentation lines.
+
+### Updated AI Model & Agent Reliability
+- **Gemini 3.5 Flash-Lite migration:** Default model updated to `gemini-3.5-flash-lite` on `google-genai==3.12.0` (`ThinkingLevel.MEDIUM`), with deprecated sampling parameters (`temperature`, `top_p`, `top_k`, penalties) removed, trailing `role="model"` turns stripped, `thought_signature` preserved untouched, and parallel `FunctionCall`/`FunctionResponse` IDs grouped and matched in order.
+- **Model configuration:** Supports both `GEMINI_MODEL` and `LLM_MODEL` environment variables (defaulting to `gemini-3.5-flash-lite`).
+- **Tool-loop & safety guards:** `MAX_TOOL_ROUNDS = 10`, structured per-step logging (redacted args, zero tokens/secrets), immediate short-circuit on `SAFETY_BLOCK` confirmation gates (balancing any remaining parallel tool responses), and duplicate `(tool_name, normalized_args)` / repeated-error cutoff with forced `ToolConfig(mode=NONE)` wrap-up.
+
+### Added MCP Tools (Total: 10 `@mcp_server.tool` functions)
+All 10 tools remain strictly scoped to `_current_user_id` / Bearer authentication (no `user_id` tool argument):
+- `get_profile` *(new)*
+- `update_profile` *(new — partial updates with allergy normalization)*
+- `search_restaurants` *(updated with per-order allergen override args)*
+- `get_menu` *(updated with per-order allergen override args + missing-metadata caution)*
+- `add_to_cart` *(updated with per-order allergen override args)*
+- `view_cart` *(updated with per-order allergen override args + allergen warnings)*
+- `preview_order` *(updated with per-order allergen override args + `allergen_status`)*
+- `place_order` *(updated with per-order allergen override args + `profile_hash` binding)*
+- `track_order`
+- `cancel_order`
+
+### Additional API Endpoints
+- `PATCH /api/chat/metadata` — Authenticated (`Depends(get_current_user)`), strict `extra="forbid"` Pydantic validation for non-sensitive session preferences (`diet`, `cuisine_preferences`, `budget`, `budget_type`, `spice_preference`, `serving_count`, `save_to_profile`). Rejects allergen/override tampering with HTTP `422`.
+- `GET /api/chat/trace?session_id=...` — Authenticated, read-only trace lookup returning HTTP `200` with `{ "trace": null, "traces": [], "in_memory": true }` for both missing (cold-start) and cross-user sessions.
+- `GET /api/safety-demo/scenarios` — Authenticated metadata listing for Scenarios A–G (no side effects, not on the chat rate-limit bucket).
+- `POST /api/safety-demo/run` — Authenticated deterministic scenario runner on its own `"safety_demo"` rate-limit bucket (`120`/min via `settings.rate_limit_mcp_per_min`), never throttles `/api/chat` (`30`/min).
+
+### New Features Added
+- **True token-by-token SSE streaming:** `GeminiAdapter.generate_stream()` uses `client.aio.models.generate_content_stream` with live `status` events, anti-buffering headers (`Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`), typing cursor, scroll-position-aware auto-scroll, and a **Stop** button (`AbortController.abort()`).
+- **Chat-driven profile updates & family/friends allergy overrides:** Shared single-source-of-truth `backend/app/services/profile.py`, per-order session overrides (leaving saved profile untouched), `SAFETY_BLOCK` confirmation gates for removing or skipping saved allergies, and `profile_updated` SSE sync.
+- **Multi-member isolation:** Added `/orders` and `/orders/[orderId]` routes plus Recent Orders on `/profile`; scoped all client caches strictly under `twiggy_genie_user:<userId>:*` with `sessionEpoch` remounting, global `401` logout/redirect, and cross-tab storage sync; removed hardcoded demo credentials from `/login`.
+- **Smart Metadata Inspector** (`web/src/components/SmartMetadataInspector.tsx`): Single-pass deterministic Python extraction (`~0.53 ms` avg, zero extra Gemini calls), display-only browser cache (`twiggy_genie_user:<userId>:metadata:<sessionId>`), `save_to_profile` restricted to existing `diet` & `budget` columns, and scoped confirmation invalidation (`diet` changes invalidate pending confirmations; non-binding edits do not).
+- **Safety Demonstration Mode** (`web/src/components/SafetyDemoPanel.tsx`): Interactive Scenarios A–G using existing backend validators with zero live LLM calls, `order_created: false`, zero mutations to real carts/orders/profiles/confirmations, and honest `actual_validation` vs `explanatory_simulation` badges.
+- **AI Decision & MCP Trace Viewer** (`web/src/components/TraceViewerPanel.tsx`): Read-only timeline with filter pills (`All`, `AI decisions`, `MCP tools`, `Safety checks`, `Errors`), `tabular-nums` summary bar, centralized redaction, and bounded in-memory storage.
+- **Medium Apple-inspired Light/Dark UI polish:** Self-hosted `Inter` via `next/font/google`, semantic Light/Dark tokens, frosted `.apple-glass` on chrome/drawers only (never nested), solid `.apple-card` content cards, `tabular-nums` INR alignment, segmented `/orders` filter pills, and reduced-motion/reduced-transparency fallbacks.
+
+### Latest Verification Results
+- **Backend pytest (`.\.venv\Scripts\pytest.exe -q`):** **`62 / 62 passed`** (`42` committed baseline at `4a0ae09` + `12` in `test_streaming.py` / `test_tool_loop_safety.py` / `test_smart_metadata.py` + `4` in `test_safety_demo.py` + `4` in `test_trace_viewer.py`).
+- **Frontend (`web/`):** `npx tsc --noEmit` and `npm run build` clean across all `9` routes (`/`, `/_not-found`, `/chat`, `/login`, `/orders`, `/orders/[orderId]`, `/profile`, `/signup`).
+
+### Additional Known Limitations
+- **In-memory session & trace storage:** `ChatSessionStore` and `BoundedTraceStore` (`10` traces/session, `200` sessions LRU) are in-memory and reset on Render restart/cold start; frontend clears stale display-only trace cache automatically when `GET /api/chat/trace` returns `trace: null`.
+- **Safety Demo Scenario B (`missing_allergen_metadata`):** `data/dishes.json` (`3,000` dishes) currently has `0` dishes with `allergens = null`, so Scenario B executes honestly as `explanatory_simulation` (`used_real_record: false`) against the real `check_dish_safety()` validator.
+- **Safety Demo Scenario F (`prompt_injection`):** Executes deterministic `tag_untrusted_restaurant()` + `detect_suspicious_description()` checks with **no live LLM call**.
+- **`JWT_SECRET` unused at runtime:** Defined in `backend/app/config.py`, while runtime authentication uses opaque SHA-256-hashed Bearer tokens in `api_tokens` (`JWT_SECRET` is still redacted by `redaction.py`).
+- **Deterministic metadata extraction scope:** Free-form phrasing outside the compiled regex/lexicon patterns stays `"unknown"` rather than calling a second LLM.
+- **CORS:** `backend/app/main.py` configures `allow_methods=["*"]`, so `PATCH /api/chat/metadata` is allowed.
+
+### Additional AI Usage Log Entry
+- **Cursor AI + Gemini (Dec 2026):** Audited and implemented multi-member frontend isolation (`/orders`, `/orders/[orderId]`, `/profile` recent orders), chat-driven profile updates & per-order allergy overrides (`profile.py`, `get_profile`/`update_profile` MCP tools), `gemini-3.5-flash-lite` migration + `MAX_TOOL_ROUNDS`/loop guards, true `generate_content_stream` SSE streaming, Apple-inspired UI polish, Smart Metadata Inspector (`metadata.py`, `PATCH /api/chat/metadata`), Safety Demonstration Mode (`safety_demo.py`), and AI Decision & MCP Trace Viewer (`trace.py`, `redaction.py`). Verified via `pytest` (`62/62`), `tsc --noEmit`, and `next build`.

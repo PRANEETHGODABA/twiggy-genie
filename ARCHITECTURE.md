@@ -84,3 +84,76 @@ flowchart LR
 - **Fail-closed allergen metadata (`dishes.allergens` nullable):** Guarantees missing/corrupt allergen data is blocked instead of silently treated as safe.
 - **Allergen alias normalization:** Maps common user/UI plurals (`"peanuts"` → `"peanut"`, `"eggs"` → `"egg"`, `"tree nuts"` → `"tree_nut"`) so profile rules match canonical dataset labels without altering dataset IDs.
 - **`bcrypt` directly instead of `passlib`:** Avoids `passlib 1.7.4` incompatibility with `bcrypt 5.0.0` while preserving standard `$2b$` hashes.
+
+
+---
+
+## Additional Feature Architecture (Dec 2026)
+
+> Note: Earlier sections above describe the initial 8-tool architecture; this appended section documents the latest extensions without modifying prior lines or altering existing DB tables or MCP tool schemas.
+
+### Extension Flow Diagram
+
+```mermaid
+flowchart LR
+  subgraph WEB["web/ (Next.js 15.5.31)"]
+    CHAT["/chat\n(SSE + Stop button)"]
+    PANEL["Segmented Side Panel\n(Inspector | Safety Demo | Trace)"]
+  end
+
+  subgraph API["FastAPI Routes"]
+    STREAM["POST /api/chat/stream\nGET /api/chat/trace\nPATCH /api/chat/metadata"]
+    DEMO_R["GET /api/safety-demo/scenarios\nPOST /api/safety-demo/run"]
+  end
+
+  subgraph CORE["Backend Services (Zero DB Migrations)"]
+    GENIE["GenieAgent\n(gemini-3.5-flash-lite, generate_content_stream)"]
+    META["services/metadata.py\n(deterministic extractor + PATCH)"]
+    TRACE["services/trace.py\n(BoundedTraceStore LRU)"]
+    REDACT["services/redaction.py\n(privacy/secret sanitizer)"]
+    DEMO["services/safety_demo.py\n(Scenarios A-G, zero LLM)"]
+    PROFILE["services/profile.py\n(shared profile CRUD)"]
+    GUARD["services/guardrails.py & commerce.py"]
+  end
+
+  MCP["/mcp FastMCP\n(10 tools, unchanged schemas)"]
+  DB["Neon PostgreSQL\n(11 existing tables unchanged)"]
+
+  CHAT -->|"Bearer + SSE"| STREAM
+  PANEL -->|"PATCH metadata / GET trace"| STREAM
+  PANEL -->|"GET scenarios / POST run"| DEMO_R
+  STREAM --> GENIE
+  STREAM --> META
+  STREAM --> TRACE
+  GENIE --> META
+  GENIE --> TRACE
+  TRACE --> REDACT
+  GENIE -->|"Streamable HTTP + Bearer"| MCP
+  MCP --> PROFILE
+  MCP --> GUARD
+  DEMO_R --> DEMO
+  DEMO --> GUARD
+  DEMO --> REDACT
+  PROFILE --> DB
+  GUARD --> DB
+```
+
+### Additive SSE Events (`POST /api/chat/stream`)
+Anti-buffering headers enabled: `Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`.
+
+- **Existing events preserved:** `status`, `metadata`, `tool_call`, `tool_result`, `cart_update`, `profile_updated`, `token` (payload carries both `text` and `delta`), `done` (extended additively with `metadata`, `ordering_context`, `profile_updated`, `updated_profile`, `trace_id`, `request_id`, `trace`), `error`.
+- **New additive trace events (monotonic `seq` + `trace_id` / `request_id`):**
+  - `trace_start` — start of turn with redacted user summary and metadata summary
+  - `decision` — observable decision lines only (never hidden CoT or `thought_signature`)
+  - `tool_start` — MCP tool invocation start with redacted `input_summary` (tracked separately by `sequence` so `ToolCallDrawer` is not duplicated)
+  - `safety_check` — emitted strictly for checks that actually executed (`diet`, `allergen`, `missing_allergen_metadata`, `jain`, `restaurant_open`, `budget`, `confirmation_validity`, `high_value_confirmation`, `profile_hash_binding`)
+  - `recommendation` — real-only evidence returned by `search_restaurants` / `get_menu` (`"Unknown"` / `"Not available"` when absent)
+  - `trace_complete` — turn completion timing and full bounded `ChatTrace` snapshot
+
+### New Security, Privacy & Trade-off Decisions
+- **Centralized redaction (`backend/app/services/redaction.py`):** Strips Bearer/API tokens, `GEMINI_API_KEY`, `GROQ_API_KEY`, `JWT_SECRET`, passwords, `DATABASE_URL`, `authorization` headers, `thought`/`thought_signature`, full street addresses, and raw `lat`/`lng` before storing traces or emitting SSE trace events, while preserving dish and restaurant names.
+- **Non-committing Scenario G & separate rate-limit bucket:** Because `commerce.place_order` commits internally, Scenario G uses pure in-memory checks (missing, expired, reused confirmations) with zero DB writes and `order_created: false`. `POST /api/safety-demo/run` uses a dedicated `"safety_demo"` sliding-window bucket (`settings.rate_limit_mcp_per_min` = `120`/min) so demo runs never consume `/api/chat`'s `30`/min quota; `GET /api/safety-demo/scenarios` is unthrottled.
+- **Non-probing `GET /api/chat/trace`:** Enforces `Depends(get_current_user)` (`401` when unauthenticated), and returns HTTP `200` with `{ "trace": null, "traces": [], "in_memory": true }` both for missing/cold-start sessions and for sessions owned by another user (preventing session-ID probing leaks and avoiding cold-start `404` console noise).
+- **Display-only client caches:** Browser storage uses member-scoped keys (`twiggy_genie_user:<userId>:*`, including `:metadata:<sessionId>` and `:trace:<sessionId>`) strictly for repaint/UX — never sent back to authorize orders or drive safety checks, overwritten by authoritative backend responses, and purged on logout / `401` / account switch / **New chat**.
+- **Bounded memory & zero extra LLM calls:** `BoundedTraceStore` caps memory at `10` traces per `(user_id, session_id)` and `200` sessions (LRU). Metadata extraction, Safety Demo, and Trace Viewer add **`0`** extra Gemini API calls per turn.
+- **Zero schema migrations:** Reuses the existing 11-table Neon PostgreSQL schema unchanged (`profiles` persists only `diet` and `budget` from `PATCH /api/chat/metadata`; `cuisine_preferences`, `spice_preference`, `budget_type`, and `serving_count` remain session-only).
